@@ -26,10 +26,25 @@
 #define ISOCLINE_PAIRWISE_SIMD_DISPATCH 0
 #endif
 #include <algorithm>
+#include <atomic>
+#include <cstdlib>
+#include <exception>
 #include <limits>
+#include <memory>
+#include <mutex>
+#include <type_traits>
 
 #ifdef _OPENMP
 #include <omp.h>
+#else
+#include <condition_variable>
+#include <thread>
+#if !defined(_WIN32)
+#include <pthread.h>
+#include <unistd.h>
+#elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+#include <intrin.h>
+#endif
 #endif
 
 #ifndef ISOCLINE_RESTRICT
@@ -49,6 +64,574 @@
 #define ISOCLINE_API
 #endif
 #endif
+
+// =========================================================================
+// Portable C++17 Multi-Threading Layer (OpenMP on Linux/Windows; reusable
+// zero-dependency std::thread worker pool on macOS / non-OpenMP builds)
+// =========================================================================
+namespace iso_mt {
+
+// Per-thread worker cap set by pql_worker_init_c() (thread-local on all OSes).
+static thread_local int tl_thread_cap = 0;
+
+static inline void set_thread_cap(int cap) noexcept {
+    tl_thread_cap = cap;
+}
+
+static inline bool get_env_copy(const char* name, char* buf, size_t buf_sz) noexcept {
+    if (!name || !buf || buf_sz == 0) return false;
+#if defined(_MSC_VER)
+    size_t req = 0;
+    if (getenv_s(&req, buf, buf_sz, name) != 0 || req == 0) return false;
+    return true;
+#else
+    const char* v = std::getenv(name);
+    if (!v || !v[0]) return false;
+    std::strncpy(buf, v, buf_sz - 1);
+    buf[buf_sz - 1] = '\0';
+    return true;
+#endif
+}
+
+// Strict OpenMP-compatible positive integer parser ("4", " 4 ", "4,1").
+// Returns 0 if unset or invalid (rejects "0", "-2", "abc", "4x").
+static inline int parse_thread_env(const char* name, int max_cap) noexcept {
+    char buf[64];
+    if (!get_env_copy(name, buf, sizeof(buf))) return 0;
+    const char* p = buf;
+    while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') ++p;
+    if (*p < '0' || *p > '9') return 0;
+    int64_t val = 0;
+    while (*p >= '0' && *p <= '9') {
+        if (val < static_cast<int64_t>(max_cap)) {
+            val = val * 10 + static_cast<int64_t>(*p - '0');
+        }
+        ++p;
+    }
+    while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') ++p;
+    if (*p != '\0' && *p != ',') return 0;
+    if (val <= 0) return 0;
+    return static_cast<int>(std::min<int64_t>(val, static_cast<int64_t>(max_cap)));
+}
+
+#ifdef _OPENMP
+
+static inline int hw_procs() noexcept {
+    const int np = omp_get_num_procs();
+    return np > 0 ? np : 1;
+}
+
+static inline int max_cap() noexcept {
+    return std::min(256, std::max(hw_procs() * 2, 64));
+}
+
+static inline int effective_threads() noexcept {
+    if (tl_thread_cap == 1 || omp_in_parallel()) return 1;
+    int nt = parse_thread_env("ISOCLINE_NUM_THREADS", max_cap());
+    if (nt <= 0) nt = omp_get_max_threads();
+    if (tl_thread_cap > 0 && nt > tl_thread_cap) nt = tl_thread_cap;
+    return nt > 0 ? nt : 1;
+}
+
+static inline int pql_workers() noexcept {
+    if (tl_thread_cap == 1 || omp_in_parallel()) return 1;
+    return std::max(1, std::min(hw_procs(), effective_threads()));
+}
+
+#else // !defined(_OPENMP): zero-dependency C++17 std::thread worker pool
+
+static thread_local bool tl_in_worker = false;
+
+static inline int hw_procs() noexcept {
+    const unsigned hc = std::thread::hardware_concurrency();
+    return hc > 0u ? static_cast<int>(hc) : 1;
+}
+
+static inline int max_cap() noexcept {
+    return std::min(256, std::max(hw_procs() * 2, 64));
+}
+
+static inline int effective_threads() noexcept {
+    if (tl_in_worker || tl_thread_cap == 1) return 1;
+    const int cap = max_cap();
+    int nt = parse_thread_env("ISOCLINE_NUM_THREADS", cap);
+    if (nt <= 0) nt = parse_thread_env("OMP_NUM_THREADS", cap);
+    if (nt <= 0) nt = hw_procs();
+    if (tl_thread_cap > 0 && nt > tl_thread_cap) nt = tl_thread_cap;
+    return nt > 0 ? nt : 1;
+}
+
+static inline int pql_workers() noexcept {
+    if (tl_in_worker || tl_thread_cap == 1) return 1;
+    return std::max(1, std::min(hw_procs(), effective_threads()));
+}
+
+static inline void cpu_relax() noexcept {
+#if defined(__aarch64__) && defined(__APPLE__)
+    asm volatile("isb" ::: "memory");
+#elif defined(__aarch64__) || defined(__arm__)
+    asm volatile("yield" ::: "memory");
+#elif defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
+#if defined(_MSC_VER)
+    _mm_pause();
+#else
+    asm volatile("pause" ::: "memory");
+#endif
+#else
+    std::this_thread::yield();
+#endif
+}
+
+static inline uint64_t pack_job_word(uint64_t gen, int nt, bool allow_spin) noexcept {
+    return (gen << 16)
+         | (allow_spin ? (uint64_t(1) << 15) : uint64_t(0))
+         | (static_cast<uint64_t>(nt) & 0x7FFFu);
+}
+
+struct alignas(128) PoolState {
+    using TrampolineFn = void (*)(void* ctx, int tid, int nt);
+
+#if !defined(_WIN32)
+    pid_t owner_pid = 0;
+#endif
+    // Lock order DAG: g_init_mtx -> dispatch_mtx -> pool_mtx -> done_mtx -> exc_mtx
+    std::mutex dispatch_mtx;
+    std::mutex pool_mtx;
+    std::condition_variable work_cv;
+    std::mutex done_mtx;
+    std::condition_variable done_cv;
+    std::mutex exc_mtx;
+
+    TrampolineFn job_fn = nullptr;
+    void* job_ctx = nullptr;
+    std::exception_ptr job_exc = nullptr;
+
+    // Isolated 128-byte cache lines (Apple Silicon L1/L2 line size)
+    alignas(128) std::atomic<uint64_t> job_word{0};
+    alignas(128) std::atomic<int> remaining{0};
+    alignas(128) std::atomic<uint64_t> sleeping_lo{0};
+    alignas(128) std::atomic<int> sleeping_hi{0};
+    alignas(128) std::atomic<bool> caller_waiting{false};
+    alignas(128) std::atomic<bool> has_exc{false};
+    alignas(128) std::atomic<bool> stop{false};
+
+    std::vector<std::thread> workers;
+};
+
+static void worker_loop(PoolState* st, int w_id, uint64_t init_gen) noexcept {
+    tl_in_worker = true;
+    uint64_t seen_gen = init_gen;
+    bool should_spin = false;
+    for (;;) {
+        uint64_t w = st->job_word.load(std::memory_order_acquire);
+        uint64_t cur_gen = w >> 16;
+        int cur_nt = static_cast<int>(w & 0x7FFFu);
+        if ((cur_gen == seen_gen || w_id >= cur_nt) && !st->stop.load(std::memory_order_acquire)) {
+            if (cur_gen != seen_gen) {
+                seen_gen = cur_gen;
+                should_spin = false;
+            }
+            if (should_spin) {
+                for (int spin = 0; spin < 4096; ++spin) {
+                    cpu_relax();
+                    w = st->job_word.load(std::memory_order_acquire);
+                    cur_gen = w >> 16;
+                    cur_nt = static_cast<int>(w & 0x7FFFu);
+                    if (st->stop.load(std::memory_order_acquire)) break;
+                    if (cur_gen != seen_gen) {
+                        if (w_id < cur_nt) break;
+                        seen_gen = cur_gen;
+                        should_spin = false;
+                        break;
+                    }
+                }
+            }
+            if ((cur_gen == seen_gen || w_id >= cur_nt) && !st->stop.load(std::memory_order_acquire)) {
+                std::unique_lock<std::mutex> lk(st->pool_mtx);
+                if (w_id < 64) {
+                    st->sleeping_lo.fetch_or(uint64_t(1) << w_id, std::memory_order_seq_cst);
+                } else {
+                    st->sleeping_hi.fetch_add(1, std::memory_order_seq_cst);
+                }
+                st->work_cv.wait(lk, [&] {
+                    if (st->stop.load(std::memory_order_seq_cst)) return true;
+                    const uint64_t cw = st->job_word.load(std::memory_order_seq_cst);
+                    return (cw >> 16) != seen_gen && w_id < static_cast<int>(cw & 0x7FFFu);
+                });
+                if (w_id < 64) {
+                    st->sleeping_lo.fetch_and(~(uint64_t(1) << w_id), std::memory_order_release);
+                } else {
+                    st->sleeping_hi.fetch_sub(1, std::memory_order_release);
+                }
+                w = st->job_word.load(std::memory_order_acquire);
+                cur_gen = w >> 16;
+                cur_nt = static_cast<int>(w & 0x7FFFu);
+            }
+        }
+        if (st->stop.load(std::memory_order_acquire)) {
+            break;
+        }
+        seen_gen = cur_gen;
+        const bool allow_spin = ((w >> 15) & 1u) != 0u;
+        if (w_id < cur_nt) {
+            try {
+                st->job_fn(st->job_ctx, w_id, cur_nt);
+            } catch (...) {
+                if (!st->has_exc.exchange(true, std::memory_order_acq_rel)) {
+                    std::lock_guard<std::mutex> elk(st->exc_mtx);
+                    st->job_exc = std::current_exception();
+                }
+            }
+            if (st->remaining.fetch_sub(1, std::memory_order_seq_cst) == 1) {
+                if (st->caller_waiting.load(std::memory_order_seq_cst)) {
+                    std::lock_guard<std::mutex> dlk(st->done_mtx);
+                    st->done_cv.notify_one();
+                }
+            }
+            should_spin = allow_spin;
+        } else {
+            should_spin = false;
+        }
+    }
+    tl_in_worker = false;
+}
+
+#if !defined(_WIN32)
+static pthread_mutex_t g_init_mtx = PTHREAD_MUTEX_INITIALIZER;
+static pthread_once_t g_atfork_once = PTHREAD_ONCE_INIT;
+static PoolState* g_pool = nullptr;
+
+static void atfork_prepare() {
+    pthread_mutex_lock(&g_init_mtx);
+    PoolState* st = g_pool;
+    if (st != nullptr) {
+        st->dispatch_mtx.lock();
+        st->pool_mtx.lock();
+        st->done_mtx.lock();
+        st->exc_mtx.lock();
+    }
+}
+
+static void atfork_parent() {
+    PoolState* st = g_pool;
+    if (st != nullptr) {
+        st->exc_mtx.unlock();
+        st->done_mtx.unlock();
+        st->pool_mtx.unlock();
+        st->dispatch_mtx.unlock();
+    }
+    pthread_mutex_unlock(&g_init_mtx);
+}
+
+static void atfork_child() {
+    // Strictly async-signal-safe: abandon parent PoolState without delete/free/join.
+    g_pool = nullptr;
+    tl_in_worker = false;
+    pthread_mutex_unlock(&g_init_mtx);
+}
+
+static void shutdown_pool() {
+    pthread_mutex_lock(&g_init_mtx);
+    PoolState* st = g_pool;
+    if (st != nullptr && st->owner_pid == getpid()) {
+        if (st->dispatch_mtx.try_lock()) {
+            {
+                std::lock_guard<std::mutex> lk(st->pool_mtx);
+                st->stop.store(true, std::memory_order_seq_cst);
+                st->work_cv.notify_all();
+            }
+            for (auto& th : st->workers) {
+                if (th.joinable()) th.join();
+            }
+            st->workers.clear();
+            st->dispatch_mtx.unlock();
+            g_pool = nullptr;
+            delete st;
+        }
+    }
+    pthread_mutex_unlock(&g_init_mtx);
+}
+
+static void register_process_hooks() {
+    pthread_atfork(atfork_prepare, atfork_parent, atfork_child);
+    std::atexit(shutdown_pool);
+}
+
+static PoolState* get_pool() {
+    pthread_once(&g_atfork_once, register_process_hooks);
+    pthread_mutex_lock(&g_init_mtx);
+    const pid_t me = getpid();
+    if (g_pool == nullptr || g_pool->owner_pid != me) {
+        g_pool = new PoolState();
+        g_pool->owner_pid = me;
+    }
+    PoolState* st = g_pool;
+    pthread_mutex_unlock(&g_init_mtx);
+    return st;
+}
+#else
+static PoolState* get_pool() {
+    static std::mutex init_mtx;
+    static PoolState* pool = nullptr;
+    std::lock_guard<std::mutex> lk(init_mtx);
+    if (pool == nullptr) pool = new PoolState();
+    return pool;
+}
+#endif
+
+template <typename Fn>
+static void dispatch(int nt, Fn&& fn) {
+    if (nt <= 1 || tl_in_worker || tl_thread_cap == 1) {
+        fn(0, 1);
+        return;
+    }
+    PoolState* st = get_pool();
+    std::unique_lock<std::mutex> dlk(st->dispatch_mtx);
+
+    const int needed = nt - 1;
+    if (static_cast<int>(st->workers.size()) < needed) {
+        std::lock_guard<std::mutex> plk(st->pool_mtx);
+        const uint64_t cur_gen = st->job_word.load(std::memory_order_relaxed) >> 16;
+        while (static_cast<int>(st->workers.size()) < needed) {
+            const int w_id = static_cast<int>(st->workers.size()) + 1;
+            try {
+                st->workers.emplace_back(worker_loop, st, w_id, cur_gen);
+            } catch (...) {
+                break;
+            }
+        }
+    }
+    const int actual_nt = std::min(nt, static_cast<int>(st->workers.size()) + 1);
+    if (actual_nt <= 1) {
+        dlk.unlock();
+        fn(0, 1);
+        return;
+    }
+
+    using FnT = typename std::remove_reference<Fn>::type;
+    auto trampoline = [](void* ctx, int tid, int n_t) {
+        (*static_cast<FnT*>(ctx))(tid, n_t);
+    };
+    st->job_fn = trampoline;
+    st->job_ctx = const_cast<void*>(static_cast<const void*>(std::addressof(fn)));
+    st->job_exc = nullptr;
+    st->has_exc.store(false, std::memory_order_relaxed);
+    st->remaining.store(actual_nt - 1, std::memory_order_relaxed);
+
+    const bool allow_spin = (actual_nt <= hw_procs());
+    const uint64_t next_gen = (st->job_word.load(std::memory_order_relaxed) >> 16) + 1;
+    st->job_word.store(pack_job_word(next_gen, actual_nt, allow_spin), std::memory_order_seq_cst);
+
+    const uint64_t need_mask = (actual_nt >= 64) ? ~uint64_t(0) : ((uint64_t(1) << actual_nt) - 1u);
+    const bool need_wake = ((st->sleeping_lo.load(std::memory_order_seq_cst) & need_mask) != 0u)
+                        || (actual_nt > 64 && st->sleeping_hi.load(std::memory_order_seq_cst) > 0);
+    if (need_wake) {
+        std::lock_guard<std::mutex> plk(st->pool_mtx);
+        st->work_cv.notify_all();
+    }
+
+    std::exception_ptr caller_exc = nullptr;
+    try {
+        fn(0, actual_nt);
+    } catch (...) {
+        caller_exc = std::current_exception();
+    }
+
+    if (st->remaining.load(std::memory_order_acquire) != 0) {
+        if (allow_spin) {
+            for (int spin = 0; spin < 4096; ++spin) {
+                if (st->remaining.load(std::memory_order_acquire) == 0) break;
+                cpu_relax();
+            }
+        }
+        if (st->remaining.load(std::memory_order_acquire) != 0) {
+            std::unique_lock<std::mutex> wlk(st->done_mtx);
+            st->caller_waiting.store(true, std::memory_order_seq_cst);
+            st->done_cv.wait(wlk, [&] {
+                return st->remaining.load(std::memory_order_seq_cst) == 0;
+            });
+            st->caller_waiting.store(false, std::memory_order_release);
+        }
+    }
+
+    std::exception_ptr rethrow_exc = caller_exc;
+    if (!rethrow_exc && st->has_exc.load(std::memory_order_acquire)) {
+        std::lock_guard<std::mutex> elk(st->exc_mtx);
+        rethrow_exc = st->job_exc;
+        st->job_exc = nullptr;
+    }
+    st->job_fn = nullptr;
+    st->job_ctx = nullptr;
+    dlk.unlock();
+    if (rethrow_exc) {
+        std::rethrow_exception(rethrow_exc);
+    }
+}
+
+#endif // _OPENMP
+
+static inline int plan_workers(int64_t n, int64_t grain = 1, int max_workers = 0) noexcept {
+    if (n <= 0) return 0;
+    const int64_t g = (grain > 1) ? grain : 1;
+    if (n <= g) return 1;
+    int eff = effective_threads();
+    if (max_workers > 0 && eff > max_workers) eff = max_workers;
+    if (eff <= 1) return 1;
+    const int64_t max_tasks = (n - 1) / g + 1;
+    return static_cast<int>(std::min<int64_t>(eff, max_tasks));
+}
+
+template <typename Fn>
+static inline void parallel_for_static(int64_t n, Fn&& body, int64_t grain = 1, int max_workers = 0) {
+    const int nw = plan_workers(n, grain, max_workers);
+    if (nw <= 0) return;
+    if (nw == 1) {
+        for (int64_t i = 0; i < n; ++i) body(i);
+        return;
+    }
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(static) num_threads(nw)
+    for (int64_t i = 0; i < n; ++i) {
+        body(i);
+    }
+#else
+    const int64_t g = (grain > 1) ? grain : 1;
+    const int64_t target_chunks = static_cast<int64_t>(nw) * 8;
+    const int64_t chunk = std::max<int64_t>(g, (n - 1) / target_chunks + 1);
+    alignas(128) std::atomic<int64_t> cursor{0};
+    dispatch(nw, [&](int /*tid*/, int /*nt*/) {
+        for (;;) {
+            const int64_t lo = cursor.fetch_add(chunk, std::memory_order_relaxed);
+            if (lo >= n) break;
+            const int64_t hi = std::min<int64_t>(lo + chunk, n);
+            for (int64_t i = lo; i < hi; ++i) body(i);
+        }
+    });
+#endif
+}
+
+template <typename Fn>
+static inline void parallel_for_dynamic(int64_t n, int64_t chunk, Fn&& body, int max_workers = 0) {
+    const int64_t ch = (chunk > 1) ? chunk : 1;
+    const int nw = plan_workers(n, ch, max_workers);
+    if (nw <= 0) return;
+    if (nw == 1) {
+        for (int64_t i = 0; i < n; ++i) body(i);
+        return;
+    }
+#ifdef _OPENMP
+    const int ch_i = (ch > INT32_MAX) ? INT32_MAX : static_cast<int>(ch);
+    #pragma omp parallel for schedule(dynamic, ch_i) num_threads(nw)
+    for (int64_t i = 0; i < n; ++i) {
+        body(i);
+    }
+#else
+    alignas(128) std::atomic<int64_t> cursor{0};
+    dispatch(nw, [&](int /*tid*/, int /*nt*/) {
+        for (;;) {
+            const int64_t lo = cursor.fetch_add(ch, std::memory_order_relaxed);
+            if (lo >= n) break;
+            const int64_t hi = std::min<int64_t>(lo + ch, n);
+            for (int64_t i = lo; i < hi; ++i) body(i);
+        }
+    });
+#endif
+}
+
+template <typename WorkerFn>
+static inline void parallel_region_static(int64_t n, int64_t grain, WorkerFn&& worker_fn, int max_workers = 0) {
+    const int nw = plan_workers(n, grain, max_workers);
+    if (nw <= 0) return;
+    if (nw == 1) {
+        bool done = false;
+        auto next_range = [&](int64_t& lo, int64_t& hi) -> bool {
+            if (done) return false;
+            done = true; lo = 0; hi = n;
+            return true;
+        };
+        worker_fn(0, 1, next_range);
+        return;
+    }
+#ifdef _OPENMP
+    #pragma omp parallel num_threads(nw)
+    {
+        const int tid = omp_get_thread_num();
+        const int nt = omp_get_num_threads();
+        const int64_t base = n / nt;
+        const int64_t rem = n % nt;
+        const int64_t my_lo = static_cast<int64_t>(tid) * base + std::min<int64_t>(tid, rem);
+        const int64_t my_hi = my_lo + base + (tid < rem ? 1 : 0);
+        bool done = (my_lo >= my_hi);
+        auto next_range = [&](int64_t& lo, int64_t& hi) -> bool {
+            if (done) return false;
+            done = true; lo = my_lo; hi = my_hi;
+            return true;
+        };
+        worker_fn(tid, nt, next_range);
+    }
+#else
+    const int64_t g = (grain > 1) ? grain : 1;
+    const int64_t target_chunks = static_cast<int64_t>(nw) * 8;
+    const int64_t chunk = std::max<int64_t>(g, (n - 1) / target_chunks + 1);
+    alignas(128) std::atomic<int64_t> cursor{0};
+    dispatch(nw, [&](int tid, int nt) {
+        auto next_range = [&](int64_t& lo, int64_t& hi) -> bool {
+            const int64_t start = cursor.fetch_add(chunk, std::memory_order_relaxed);
+            if (start >= n) return false;
+            lo = start;
+            hi = std::min<int64_t>(start + chunk, n);
+            return true;
+        };
+        worker_fn(tid, nt, next_range);
+    });
+#endif
+}
+
+template <typename WorkerFn>
+static inline void parallel_region_dynamic(int64_t n, int64_t chunk, WorkerFn&& worker_fn, int max_workers = 0) {
+    const int64_t ch = (chunk > 1) ? chunk : 1;
+    const int nw = plan_workers(n, ch, max_workers);
+    if (nw <= 0) return;
+    if (nw == 1) {
+        bool done = false;
+        auto next_range = [&](int64_t& lo, int64_t& hi) -> bool {
+            if (done) return false;
+            done = true; lo = 0; hi = n;
+            return true;
+        };
+        worker_fn(0, 1, next_range);
+        return;
+    }
+    alignas(128) std::atomic<int64_t> cursor{0};
+#ifdef _OPENMP
+    #pragma omp parallel num_threads(nw)
+    {
+        const int tid = omp_get_thread_num();
+        const int nt = omp_get_num_threads();
+        auto next_range = [&](int64_t& lo, int64_t& hi) -> bool {
+            const int64_t start = cursor.fetch_add(ch, std::memory_order_relaxed);
+            if (start >= n) return false;
+            lo = start;
+            hi = std::min<int64_t>(start + ch, n);
+            return true;
+        };
+        worker_fn(tid, nt, next_range);
+    }
+#else
+    dispatch(nw, [&](int tid, int nt) {
+        auto next_range = [&](int64_t& lo, int64_t& hi) -> bool {
+            const int64_t start = cursor.fetch_add(ch, std::memory_order_relaxed);
+            if (start >= n) return false;
+            lo = start;
+            hi = std::min<int64_t>(start + ch, n);
+            return true;
+        };
+        worker_fn(tid, nt, next_range);
+    });
+#endif
+}
+
+} // namespace iso_mt
 
 namespace {
 
@@ -1015,23 +1598,40 @@ void accumulate_csr_chunk_impl(
     // Compute cell library sizes & forensic checks in parallel over chunk rows
     int64_t bad_nf = 0, bad_neg = 0, n_nonint = 0, n_chk = 0;
     const double int_tol = (sizeof(TData) <= 4) ? 1e-4 : 1e-5;
-    #pragma omp parallel for schedule(static) reduction(+:bad_nf,bad_neg,n_nonint,n_chk)
-    for (int64_t c = 0; c < n_chunk; ++c) {
-        int64_t start = indptr[c], end = indptr[c + 1];
-        double ec = 0.0;
-        for (int64_t pos = start; pos < end; ++pos) {
-            double v = (double)data[pos];
-            if (!std::isfinite(v)) { bad_nf += 1; continue; }
-            if (v < -1e-9) { bad_neg += 1; continue; }
-            ec += v;
-            // Subsample forensic integer check deterministically by position stride for O(1) overhead
-            if ((pos & 63) == 0) {
-                n_chk += 1;
-                double scale = std::max(1.0, std::abs(v));
-                if (std::abs(v - std::round(v)) > int_tol * scale) n_nonint += 1;
+    struct alignas(128) ChunkAcc {
+        int64_t bad_nf = 0, bad_neg = 0, n_nonint = 0, n_chk = 0;
+    };
+    const int nw_chk = iso_mt::plan_workers(n_chunk, 256);
+    std::vector<ChunkAcc> chk_accs(static_cast<size_t>(std::max(nw_chk, 1)));
+    iso_mt::parallel_region_static(n_chunk, 256, [&](int tid, int /*nt*/, auto&& next_range) {
+        int64_t l_nf = 0, l_neg = 0, l_nonint = 0, l_chk = 0;
+        int64_t lo = 0, hi = 0;
+        while (next_range(lo, hi)) {
+            for (int64_t c = lo; c < hi; ++c) {
+                int64_t start = indptr[c], end = indptr[c + 1];
+                double ec = 0.0;
+                for (int64_t pos = start; pos < end; ++pos) {
+                    double v = (double)data[pos];
+                    if (!std::isfinite(v)) { l_nf += 1; continue; }
+                    if (v < -1e-9) { l_neg += 1; continue; }
+                    ec += v;
+                    // Subsample forensic integer check deterministically by position stride for O(1) overhead
+                    if ((pos & 63) == 0) {
+                        l_chk += 1;
+                        double scale = std::max(1.0, std::abs(v));
+                        if (std::abs(v - std::round(v)) > int_tol * scale) l_nonint += 1;
+                    }
+                }
+                ell_chunk_out[c] = ec;
             }
         }
-        ell_chunk_out[c] = ec;
+        chk_accs[static_cast<size_t>(tid)] = {l_nf, l_neg, l_nonint, l_chk};
+    }, nw_chk);
+    for (int t = 0; t < nw_chk; ++t) {
+        bad_nf += chk_accs[static_cast<size_t>(t)].bad_nf;
+        bad_neg += chk_accs[static_cast<size_t>(t)].bad_neg;
+        n_nonint += chk_accs[static_cast<size_t>(t)].n_nonint;
+        n_chk += chk_accs[static_cast<size_t>(t)].n_chk;
     }
     *bad_nonfinite_out += bad_nf;
     *bad_negative_out += bad_neg;
@@ -1056,10 +1656,9 @@ void accumulate_csr_chunk_impl(
         }
     }
 
-    #pragma omp parallel for schedule(dynamic, 1)
-    for (int64_t b = 0; b < KD; ++b) {
+    iso_mt::parallel_for_dynamic(KD, 1, [&](int64_t b) {
         int64_t cs = b_ptr[(size_t)b], ce = b_ptr[(size_t)b + 1];
-        if (cs == ce) continue;
+        if (cs == ce) return;
         double Ld = 0.0, S2d = 0.0, T3d = 0.0;
         double* c_ptr = C_out + (size_t)b * (size_t)G;
         for (int64_t ii = cs; ii < ce; ++ii) {
@@ -1078,7 +1677,7 @@ void accumulate_csr_chunk_impl(
         S2_out[b] += S2d;
         T3_out[b] += T3d;
         cnt_out[b] += (ce - cs);
-    }
+    });
 }
 
 template <typename TData, typename TIdx>
@@ -1115,54 +1714,55 @@ void accumulate_psi_chunk_impl(
     // in thread-local O(G) scratch, then combine q_buf[g] - 2*(C[k,d,g]/L[k,d])*cye_buf[g] once
     // per donor: gives bit-exact cell-order permutation invariance AND eliminates c_ptr[g] lookups
     // from the inner nonzero loop!
-    #pragma omp parallel
-    {
+    iso_mt::parallel_region_dynamic(K, 1, [&](int /*tid*/, int /*nt*/, auto&& next_range) {
         std::vector<double> q_buf((size_t)G, 0.0);
         std::vector<double> cye_buf((size_t)G, 0.0);
-        #pragma omp for schedule(dynamic, 1)
-        for (int k = 0; k < K; ++k) {
-            double* npsi_k = num_psi_out + (size_t)k * (size_t)G;
-            int64_t* occ_k = occ_out ? (occ_out + (size_t)k * (size_t)G) : nullptr;
-            for (int d = 0; d < D; ++d) {
-                int64_t b = (int64_t)k * (int64_t)D + (int64_t)d;
-                int64_t cs = b_ptr[(size_t)b], ce = b_ptr[(size_t)b + 1];
-                if (cs == ce) continue;
-                double Ld = L_in[b];
-                double S2d = S2_in[b];
-                double rd = (Ld > 0.0) ? (S2d / std::max(Ld * Ld, 1e-30)) : 1.0;
-                if (Ld <= 0.0 || rd >= 0.999 || cnt_in[b] < 2) continue;
-                double inv_L = 1.0 / Ld;
-                const double* c_ptr = C_in + (size_t)b * (size_t)G;
-                std::fill(q_buf.begin(), q_buf.end(), 0.0);
-                std::fill(cye_buf.begin(), cye_buf.end(), 0.0);
-                for (int64_t ii = cs; ii < ce; ++ii) {
-                    int64_t c = b_cells[(size_t)ii];
-                    double ec = ell_chunk[c];
-                    int64_t start = indptr[c], end = indptr[c + 1];
-                    for (int64_t pos = start; pos < end; ++pos) {
-                        int64_t g = (int64_t)indices[pos];
-                        if (g >= 0 && g < G) {
-                            double v = (double)data[pos];
-                            q_buf[(size_t)g] += v * v;
-                            cye_buf[(size_t)g] += v * ec;
-                            if (occ_k && v > 0.0) occ_k[g] += 1;
+        int64_t klo = 0, khi = 0;
+        while (next_range(klo, khi)) {
+            for (int64_t k = klo; k < khi; ++k) {
+                double* npsi_k = num_psi_out + (size_t)k * (size_t)G;
+                int64_t* occ_k = occ_out ? (occ_out + (size_t)k * (size_t)G) : nullptr;
+                for (int d = 0; d < D; ++d) {
+                    int64_t b = (int64_t)k * (int64_t)D + (int64_t)d;
+                    int64_t cs = b_ptr[(size_t)b], ce = b_ptr[(size_t)b + 1];
+                    if (cs == ce) continue;
+                    double Ld = L_in[b];
+                    double S2d = S2_in[b];
+                    double rd = (Ld > 0.0) ? (S2d / std::max(Ld * Ld, 1e-30)) : 1.0;
+                    if (Ld <= 0.0 || rd >= 0.999 || cnt_in[b] < 2) continue;
+                    double inv_L = 1.0 / Ld;
+                    const double* c_ptr = C_in + (size_t)b * (size_t)G;
+                    std::fill(q_buf.begin(), q_buf.end(), 0.0);
+                    std::fill(cye_buf.begin(), cye_buf.end(), 0.0);
+                    for (int64_t ii = cs; ii < ce; ++ii) {
+                        int64_t c = b_cells[(size_t)ii];
+                        double ec = ell_chunk[c];
+                        int64_t start = indptr[c], end = indptr[c + 1];
+                        for (int64_t pos = start; pos < end; ++pos) {
+                            int64_t g = (int64_t)indices[pos];
+                            if (g >= 0 && g < G) {
+                                double v = (double)data[pos];
+                                q_buf[(size_t)g] += v * v;
+                                cye_buf[(size_t)g] += v * ec;
+                                if (occ_k && v > 0.0) occ_k[g] += 1;
+                            }
                         }
                     }
-                }
-                double* y2_kd = sum_y2_out ? (sum_y2_out + (size_t)b * (size_t)G) : nullptr;
-                double* ye_kd = sum_ye_out ? (sum_ye_out + (size_t)b * (size_t)G) : nullptr;
-                for (int64_t g = 0; g < G; ++g) {
-                    double qv = q_buf[(size_t)g];
-                    double cyv = cye_buf[(size_t)g];
-                    if (qv != 0.0 || cyv != 0.0) {
-                        npsi_k[g] += qv - 2.0 * (c_ptr[g] * inv_L) * cyv;
-                        if (y2_kd) y2_kd[g] += qv;
-                        if (ye_kd) ye_kd[g] += cyv;
+                    double* y2_kd = sum_y2_out ? (sum_y2_out + (size_t)b * (size_t)G) : nullptr;
+                    double* ye_kd = sum_ye_out ? (sum_ye_out + (size_t)b * (size_t)G) : nullptr;
+                    for (int64_t g = 0; g < G; ++g) {
+                        double qv = q_buf[(size_t)g];
+                        double cyv = cye_buf[(size_t)g];
+                        if (qv != 0.0 || cyv != 0.0) {
+                            npsi_k[g] += qv - 2.0 * (c_ptr[g] * inv_L) * cyv;
+                            if (y2_kd) y2_kd[g] += qv;
+                            if (ye_kd) ye_kd[g] += cyv;
+                        }
                     }
                 }
             }
         }
-    }
+    });
 }
 
 } // namespace
@@ -1195,8 +1795,7 @@ static inline void csr_donor_moments_impl(
         int32_t dm = d_map_row[i];
         if (dm >= 0 && dm < D_act) d_rows[static_cast<size_t>(dm)].push_back(i);
     }
-    #pragma omp parallel for schedule(dynamic, 1)
-    for (int64_t d = 0; d < D_act; ++d) {
+    iso_mt::parallel_for_dynamic(D_act, 1, [&](int64_t d) {
         double* mu_d = mu_out + d * n_cols;
         double* sw_d = sq_w_out + d * n_cols;
         double* swt_d = sq_wt_out + d * n_cols;
@@ -1215,7 +1814,7 @@ static inline void csr_donor_moments_impl(
                 swt_d[j] += wti * v2;
             }
         }
-    }
+    });
 }
 
 template <typename TData, typename TIdx>
@@ -1236,8 +1835,7 @@ static inline void csr_scaled_ata_impl(
         local_buf.assign(static_cast<size_t>(n_blk) * static_cast<size_t>(n_cols), 0.0);
         buf_ptr = local_buf.data();
     }
-    #pragma omp parallel for schedule(static)
-    for (int b = 0; b < n_blk; ++b) {
+    iso_mt::parallel_for_static(n_blk, [&](int64_t b) {
         const int64_t r0 = (n_rows * b) / n_blk;
         const int64_t r1 = (n_rows * (b + 1)) / n_blk;
         double* out = buf_ptr + static_cast<size_t>(b) * static_cast<size_t>(n_cols);
@@ -1256,15 +1854,14 @@ static inline void csr_scaled_ata_impl(
                 out[static_cast<int64_t>(indices[p])] += coeff * static_cast<double>(data[p]);
             }
         }
-    }
-    #pragma omp parallel for schedule(static)
-    for (int64_t j = 0; j < n_cols; ++j) {
+    });
+    iso_mt::parallel_for_static(n_cols, [&](int64_t j) {
         double s = 0.0;
         for (int b = 0; b < n_blk; ++b) {
             s += buf_ptr[static_cast<size_t>(b) * static_cast<size_t>(n_cols) + static_cast<size_t>(j)];
         }
         ata_out[j] = s;
-    }
+    }, 256);
 }
 
 template <typename TData, typename TIdx>
@@ -1277,8 +1874,7 @@ static inline void csr_scaled_proj_dense_impl(
     double* Z_out
 ) {
     (void)n_cols;
-    #pragma omp parallel for schedule(static)
-    for (int64_t i = 0; i < n_rows; ++i) {
+    iso_mt::parallel_for_static(n_rows, [&](int64_t i) {
         double* zi = Z_out + static_cast<size_t>(i) * static_cast<size_t>(r_dim);
         for (int64_t j = 0; j < r_dim; ++j) zi[j] = 0.0;
         const int64_t a = indptr[i], e = indptr[i + 1];
@@ -1289,7 +1885,7 @@ static inline void csr_scaled_proj_dense_impl(
         }
         const double inv = inv_L[i];
         for (int64_t j = 0; j < r_dim; ++j) zi[j] = zi[j] * inv - shift_mu[j];
-    }
+    }, 64);
 }
 
 
@@ -1312,48 +1908,51 @@ static inline void csr_scaled_ata_block_impl(
         local_buf.assign(static_cast<size_t>(n_blk) * stride_blk, 0.0);
         buf_ptr = local_buf.data();
     }
-    #pragma omp parallel for schedule(static)
-    for (int b = 0; b < n_blk; ++b) {
-        const int64_t r0 = (n_rows * static_cast<int64_t>(b)) / n_blk;
-        const int64_t r1 = (n_rows * static_cast<int64_t>(b + 1)) / n_blk;
-        double* out = buf_ptr + static_cast<size_t>(b) * stride_blk;
-        if (work_buf != nullptr) std::memset(out, 0, stride_blk * sizeof(double));
+    iso_mt::parallel_region_static(n_blk, 1, [&](int /*tid*/, int /*nt*/, auto&& next_range) {
         std::vector<double> dot_buf(static_cast<size_t>(B), 0.0);
         double* dot = dot_buf.data();
-        for (int64_t i = r0; i < r1; ++i) {
-            const double sw = wt_sqrt_row[i];
-            if (sw == 0.0) continue;
-            const int64_t a = indptr[i], e = indptr[i + 1];
-            if (a == e) continue;
-            for (int64_t c = 0; c < B; ++c) dot[c] = 0.0;
-            for (int64_t p = a; p < e; ++p) {
-                const double val = static_cast<double>(data[p]);
-                const double* mj = M_mat + static_cast<size_t>(indices[p]) * static_cast<size_t>(B);
-                for (int64_t c = 0; c < B; ++c) dot[c] += val * mj[c];
-            }
-            const double sw2 = sw * sw;
-            bool any_nz = false;
-            for (int64_t c = 0; c < B; ++c) {
-                dot[c] *= sw2;
-                if (dot[c] != 0.0) any_nz = true;
-            }
-            if (!any_nz) continue;
-            for (int64_t p = a; p < e; ++p) {
-                const double val = static_cast<double>(data[p]);
-                double* oj = out + static_cast<size_t>(indices[p]) * static_cast<size_t>(B);
-                for (int64_t c = 0; c < B; ++c) oj[c] += dot[c] * val;
+        int64_t blo = 0, bhi = 0;
+        while (next_range(blo, bhi)) {
+            for (int64_t b = blo; b < bhi; ++b) {
+                const int64_t r0 = (n_rows * b) / n_blk;
+                const int64_t r1 = (n_rows * (b + 1)) / n_blk;
+                double* out = buf_ptr + static_cast<size_t>(b) * stride_blk;
+                if (work_buf != nullptr) std::memset(out, 0, stride_blk * sizeof(double));
+                for (int64_t i = r0; i < r1; ++i) {
+                    const double sw = wt_sqrt_row[i];
+                    if (sw == 0.0) continue;
+                    const int64_t a = indptr[i], e = indptr[i + 1];
+                    if (a == e) continue;
+                    for (int64_t c = 0; c < B; ++c) dot[c] = 0.0;
+                    for (int64_t p = a; p < e; ++p) {
+                        const double val = static_cast<double>(data[p]);
+                        const double* mj = M_mat + static_cast<size_t>(indices[p]) * static_cast<size_t>(B);
+                        for (int64_t c = 0; c < B; ++c) dot[c] += val * mj[c];
+                    }
+                    const double sw2 = sw * sw;
+                    bool any_nz = false;
+                    for (int64_t c = 0; c < B; ++c) {
+                        dot[c] *= sw2;
+                        if (dot[c] != 0.0) any_nz = true;
+                    }
+                    if (!any_nz) continue;
+                    for (int64_t p = a; p < e; ++p) {
+                        const double val = static_cast<double>(data[p]);
+                        double* oj = out + static_cast<size_t>(indices[p]) * static_cast<size_t>(B);
+                        for (int64_t c = 0; c < B; ++c) oj[c] += dot[c] * val;
+                    }
+                }
             }
         }
-    }
-    #pragma omp parallel for schedule(static)
-    for (int64_t j = 0; j < n_cols; ++j) {
+    });
+    iso_mt::parallel_for_static(n_cols, [&](int64_t j) {
         double* dst_j = ata_out + static_cast<size_t>(j) * static_cast<size_t>(B);
         for (int64_t c = 0; c < B; ++c) dst_j[c] = 0.0;
         for (int b = 0; b < n_blk; ++b) {
             const double* src_j = buf_ptr + static_cast<size_t>(b) * stride_blk + static_cast<size_t>(j) * static_cast<size_t>(B);
             for (int64_t c = 0; c < B; ++c) dst_j[c] += src_j[c];
         }
-    }
+    }, 256);
 }
 
 
@@ -1368,8 +1967,7 @@ static inline void csr_shot_var_batch_impl(
 ) {
     // Zero-copy OpenMP conditional Poisson shot-noise variance s2(r, m) = (X[row_r] @ A2[:, m]) / L_sub[r]^2.
     // Strictly deterministic across 1/4/8 threads (independent rows, double accumulators, 0 slice copies!).
-    #pragma omp parallel for schedule(static)
-    for (int64_t r = 0; r < n_out; ++r) {
+    iso_mt::parallel_for_static(n_out, [&](int64_t r) {
         const int64_t row = (idx_rows != nullptr) ? idx_rows[r] : r;
         double* dst = out_mat + static_cast<size_t>(r) * static_cast<size_t>(M);
         for (int64_t m = 0; m < M; ++m) dst[m] = 0.0;
@@ -1381,7 +1979,7 @@ static inline void csr_shot_var_batch_impl(
         }
         const double inv_L2 = 1.0 / (L_sub[r] * L_sub[r]);
         for (int64_t m = 0; m < M; ++m) dst[m] *= inv_L2;
-    }
+    }, 64);
 }
 
 
@@ -1404,10 +2002,9 @@ static inline void csr_forensic_amp_stats_impl(
     std::vector<double> blk_maxv(static_cast<size_t>(n_blk), 0.0);
     std::vector<double> blk_minp(static_cast<size_t>(n_blk), std::numeric_limits<double>::infinity());
 
-    #pragma omp parallel for schedule(static)
-    for (int b = 0; b < n_blk; ++b) {
-        const int64_t r0 = (n_rows * static_cast<int64_t>(b)) / n_blk;
-        const int64_t r1 = (n_rows * static_cast<int64_t>(b + 1)) / n_blk;
+    iso_mt::parallel_for_static(n_blk, [&](int64_t b) {
+        const int64_t r0 = (n_rows * b) / n_blk;
+        const int64_t r1 = (n_rows * (b + 1)) / n_blk;
         double* s2_b = blk_s2.data() + static_cast<size_t>(b) * static_cast<size_t>(n_cols);
         int64_t* nnz_b = blk_nnz.data() + static_cast<size_t>(b) * static_cast<size_t>(n_cols);
         int64_t* dni_b = blk_dni.data() + static_cast<size_t>(b) * static_cast<size_t>(D);
@@ -1442,7 +2039,7 @@ static inline void csr_forensic_amp_stats_impl(
         }
         blk_maxv[b] = mv;
         blk_minp[b] = mp;
-    }
+    });
 
     // Exact deterministic block order 0..n_blk-1 -> 100% bit-identical across 1/4/8 threads!
     for (int b = 0; b < n_blk; ++b) {
@@ -1510,15 +2107,15 @@ ISOCLINE_API void solve_firth_qlf_c(
     std::vector<double> logL((size_t)D);
     for (int64_t d = 0; d < D; ++d) logL[d] = std::log(std::max(L[d], 1e-12));
 
-    #pragma omp parallel
-    {
+    iso_mt::parallel_region_static(G, 16, [&](int /*tid*/, int /*nt*/, auto&& next_range) {
         std::vector<double> y0((size_t)D), beta(p), beta0(p0), mu((size_t)D), eta_f((size_t)D), w((size_t)D);
         std::vector<double> F_full((size_t)p * p), F_inv((size_t)p * p), dF((size_t)p * p), M_mat((size_t)p * p), M_pow((size_t)p * p), M_tmp((size_t)p * p);
         std::vector<double> F_null((size_t)p0 * p0), F_null_inv((size_t)p0 * p0);
         std::vector<double> grad(p), step(p), rhs(p);
 
-        #pragma omp for schedule(static)
-        for (int64_t g = 0; g < G; ++g) {
+        int64_t glo = 0, ghi = 0;
+        while (next_range(glo, ghi)) {
+        for (int64_t g = glo; g < ghi; ++g) {
             for (int64_t d = 0; d < D; ++d) {
                 double off_dg = offset_dg ? offset_dg[d * G + g] : 0.0;
                 y0[d] = std::log((C[d * G + g] + 0.5 * k[d]) / std::max(L[d], 1e-12)) - off_dg;
@@ -1789,7 +2386,8 @@ ISOCLINE_API void solve_firth_qlf_c(
             deltaD_out[g] = std::max(0.0, dev_diff + logdet_diff);
             if (converged_out) converged_out[g] = (conv_full && conv_null) ? 1 : 0;
         }
-    }
+        }
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -1824,8 +2422,7 @@ ISOCLINE_API void solve_block_firth_qlf_c(
     std::vector<double> logL((size_t)D);
     for (int64_t d = 0; d < D; ++d) logL[d] = std::log(std::max(L[d], 1e-12));
 
-    #pragma omp parallel
-    {
+    iso_mt::parallel_region_dynamic(G, 1, [&](int /*tid*/, int /*nt*/, auto&& next_range) {
         std::vector<double> y0((size_t)D), alpha((size_t)B), A_b((size_t)B), sum_sc_b((size_t)B), sum_wxb_b((size_t)B);
         std::vector<double> beta(p), beta0(std::max(p0, 1)), mu((size_t)D), w((size_t)D), sc((size_t)D);
         std::vector<double> xbar_full((size_t)B * p), xt_full((size_t)D * p);
@@ -2082,8 +2679,9 @@ ISOCLINE_API void solve_block_firth_qlf_c(
 
         // A memory-bounded tile can contain fewer genes than the previous
         // scheduling chunk. Each gene owns its output and convergence test.
-        #pragma omp for schedule(dynamic)
-        for (int64_t g = 0; g < G; ++g) {
+        int64_t glo = 0, ghi = 0;
+        while (next_range(glo, ghi)) {
+        for (int64_t g = glo; g < ghi; ++g) {
             std::fill(b_csum.begin(), b_csum.end(), 0.0);
             for (int64_t d = 0; d < D; ++d) {
                 double ow = weights_dg ? std::max(weights_dg[d * G + g], 0.0) : 1.0;
@@ -2123,7 +2721,8 @@ ISOCLINE_API void solve_block_firth_qlf_c(
             deltaD_out[g] = std::max(0.0, Dstar_null - Dstar_full);
             if (converged_out) converged_out[g] = (cf && cn) ? 1 : 0;
         }
-    }
+        }
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -2140,8 +2739,7 @@ struct NbMomentsTable {
     double logV[NM * NP];
 
     NbMomentsTable() {
-        #pragma omp parallel for schedule(dynamic, 1)
-        for (int i = 0; i < NM; ++i) {
+        iso_mt::parallel_for_dynamic(NM, 1, [&](int64_t i) {
             double lm = LM_MIN + (double)i / INV_DM;
             double mu = std::pow(10.0, lm);
             for (int j = 0; j < NP; ++j) {
@@ -2152,7 +2750,7 @@ struct NbMomentsTable {
                 logE[i * NP + j] = std::log(std::max(ev, 1e-30));
                 logV[i * NP + j] = std::log(std::max(vv, 1e-30));
             }
-        }
+        });
     }
 
     static inline double catmull_rom(double p0, double p1, double p2, double p3, double t) {
@@ -2201,8 +2799,7 @@ ISOCLINE_API void expected_deviance_moments_c(
     double* v_out        // (D, G)
 ) {
     const NbMomentsTable& tbl = _nb_moments_table();
-    #pragma omp parallel for schedule(static)
-    for (int64_t g = 0; g < G; ++g) {
+    iso_mt::parallel_for_static(G, [&](int64_t g) {
         for (int64_t d = 0; d < D; ++d) {
             size_t idx = (size_t)d * (size_t)G + (size_t)g;
             double kd = std::max(k[d], 1e-12);
@@ -2212,7 +2809,7 @@ ISOCLINE_API void expected_deviance_moments_c(
                 nb_exact_deviance_moments(mu_e, phi_e, e_out[idx], v_out[idx]);
             }
         }
-    }
+    }, 64);
 }
 
 ISOCLINE_API void expected_deviance_moments_serial_c(
@@ -2252,15 +2849,15 @@ ISOCLINE_API void pairwise_shifts_c(
     double* curvs_out         // (n_pairs,)
 ) {
     (void)D;
-    #pragma omp parallel
-    {
+    iso_mt::parallel_region_dynamic(n_pairs, 1, [&](int /*tid*/, int /*nt*/, auto&& next_range) {
         std::vector<double> lr_buf;
         lr_buf.reserve((size_t)G);
         PairGenePrecomp pg;
         pg.reserve((size_t)G);
 
-        #pragma omp for schedule(dynamic, 1)
-        for (int64_t pi_idx = 0; pi_idx < n_pairs; ++pi_idx) {
+        int64_t plo = 0, phi_hi = 0;
+        while (next_range(plo, phi_hi)) {
+        for (int64_t pi_idx = plo; pi_idx < phi_hi; ++pi_idx) {
             int64_t d1 = pairs[2 * pi_idx];
             int64_t d2 = pairs[2 * pi_idx + 1];
             double L1 = L[d1], L2 = L[d2];
@@ -2399,7 +2996,8 @@ ISOCLINE_API void pairwise_shifts_c(
             deltas_out[pi_idx] = s0.delta;
             curvs_out[pi_idx] = std::max(s0.curv, 0.0);
         }
-    }
+        }
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -2475,9 +3073,8 @@ ISOCLINE_API void csr_matvec_c(
     double* y
 ) {
     // Strictly row-parallel: each output y[i] sums in exact ascending index order ->
-    // 100% bit-identical across 1, 4, 8, ... OpenMP threads!
-    #pragma omp parallel for schedule(dynamic, 256)
-    for (int64_t i = 0; i < n_rows; ++i) {
+    // 100% bit-identical across 1, 4, 8, ... threads!
+    iso_mt::parallel_for_dynamic(n_rows, 256, [&](int64_t i) {
         int64_t s = indptr[i];
         int64_t e = indptr[i + 1];
         double acc = 0.0;
@@ -2485,7 +3082,7 @@ ISOCLINE_API void csr_matvec_c(
             acc += data[p] * x[indices[p]];
         }
         y[i] = acc;
-    }
+    });
 }
 
 static inline double canonical_odd_sign_c(int64_t n, const double* v) {
@@ -2532,7 +3129,7 @@ static inline void radix_argsort_f64_impl(int64_t n, const double *v, std::vecto
         ordinary();
         return;
     }
-#if defined(_OPENMP) && (_OPENMP >= 201511)
+#if (defined(_OPENMP) && (_OPENMP >= 201511)) || !defined(_OPENMP)
     const int64_t lanes = sc.lanes;
 #else
     const int64_t lanes = 1;
@@ -2570,13 +3167,27 @@ static inline void radix_argsort_f64_impl(int64_t n, const double *v, std::vecto
         const int mask = (1 << std::min(11, 64 - shift)) - 1;
 #if defined(_OPENMP) && (_OPENMP >= 201511)
 #pragma omp taskloop if (lanes > 1) grainsize(1)
-#endif
         for (int64_t l = 0; l < lanes; ++l) {
             auto *h = rows + stride * l;
             std::fill(h, h + mask + 1, 0);
             for (int64_t i = (n * l) / lanes; i < (n * (l + 1)) / lanes; ++i)
                 ++h[(static_cast<uint64_t>(src[i]) >> shift) & mask];
         }
+#elif !defined(_OPENMP)
+        iso_mt::parallel_for_static(lanes, [&](int64_t l) {
+            auto *h = rows + stride * l;
+            std::fill(h, h + mask + 1, 0);
+            for (int64_t i = (n * l) / lanes; i < (n * (l + 1)) / lanes; ++i)
+                ++h[(static_cast<uint64_t>(src[i]) >> shift) & mask];
+        });
+#else
+        for (int64_t l = 0; l < lanes; ++l) {
+            auto *h = rows + stride * l;
+            std::fill(h, h + mask + 1, 0);
+            for (int64_t i = (n * l) / lanes; i < (n * (l + 1)) / lanes; ++i)
+                ++h[(static_cast<uint64_t>(src[i]) >> shift) & mask];
+        }
+#endif
         int64_t off = 0;
         for (int b = 0; b <= mask; ++b)
             for (int64_t l = 0; l < lanes; ++l) {
@@ -2587,7 +3198,6 @@ static inline void radix_argsort_f64_impl(int64_t n, const double *v, std::vecto
             }
 #if defined(_OPENMP) && (_OPENMP >= 201511)
 #pragma omp taskloop if (lanes > 1) grainsize(1)
-#endif
         for (int64_t l = 0; l < lanes; ++l) {
             auto *h = rows + stride * l;
             for (int64_t i = (n * l) / lanes; i < (n * (l + 1)) / lanes; ++i) {
@@ -2595,6 +3205,23 @@ static inline void radix_argsort_f64_impl(int64_t n, const double *v, std::vecto
                 dst[h[(static_cast<uint64_t>(x) >> shift) & mask]++] = x;
             }
         }
+#elif !defined(_OPENMP)
+        iso_mt::parallel_for_static(lanes, [&](int64_t l) {
+            auto *h = rows + stride * l;
+            for (int64_t i = (n * l) / lanes; i < (n * (l + 1)) / lanes; ++i) {
+                auto x = src[i];
+                dst[h[(static_cast<uint64_t>(x) >> shift) & mask]++] = x;
+            }
+        });
+#else
+        for (int64_t l = 0; l < lanes; ++l) {
+            auto *h = rows + stride * l;
+            for (int64_t i = (n * l) / lanes; i < (n * (l + 1)) / lanes; ++i) {
+                auto x = src[i];
+                dst[h[(static_cast<uint64_t>(x) >> shift) & mask]++] = x;
+            }
+        }
+#endif
         std::swap(src, dst);
     }
     const auto less = [v](int64_t a, int64_t b) { return v[a] < v[b] || (v[a] == v[b] && a < b); };
@@ -2628,9 +3255,20 @@ static inline bool best_cut_1d_impl(int64_t n, const double *v, std::vector<int6
 #if defined(_OPENMP) && (_OPENMP >= 201511)
     const int lanes = rsc.lanes;
 #pragma omp taskloop if (lanes > 1) num_tasks(lanes)
-#endif
     for (int64_t i = 0; i < n; ++i)
         sorted[i] = v[index[i]];
+#elif !defined(_OPENMP)
+    if (rsc.lanes > 1) {
+        const int64_t grain = std::max<int64_t>(1, n / static_cast<int64_t>(rsc.lanes));
+        iso_mt::parallel_for_static(n, [&](int64_t i) { sorted[i] = v[index[i]]; }, grain, rsc.lanes);
+    } else {
+        for (int64_t i = 0; i < n; ++i)
+            sorted[i] = v[index[i]];
+    }
+#else
+    for (int64_t i = 0; i < n; ++i)
+        sorted[i] = v[index[i]];
+#endif
     double mu = 0.0;
     for (int64_t i = 0; i < n; ++i)
         mu += sorted[i];
@@ -2833,91 +3471,123 @@ ISOCLINE_API void proposals_search_batch_c(
     int64_t* size_out,      // (n_dirs,) left size t
     uint8_t* labels_out     // (n_dirs, n) left-side boolean mask for each converged dir
 ) {
-    // Strictly deterministic OpenMP parallel evaluation of ALL n_dirs projection-pursuit paths!
+    // Strictly deterministic parallel evaluation of ALL n_dirs projection-pursuit paths!
     // Each path j starts from U_init[j], iterates exact 1D Ward cut + v = F @ (F^T @ y) until fixed point,
     // and evaluates exact LODO donor valley evidence.
+    auto run_dir = [&](int64_t j, std::vector<double>& v_cur, std::vector<double>& obj,
+                       std::vector<double>& fty, std::vector<int64_t>& ord,
+                       std::vector<uint8_t>& y_cur, std::vector<uint8_t>& y_prev,
+                       RadixScratch& rsc) {
+        v_cur.resize(n); y_cur.resize(n); y_prev.resize(n);
+        const double* u0 = U_init + (size_t)j * (size_t)n;
+        std::copy(u0, u0 + n, v_cur.begin());
+        bool has_prev = false;
+        bool converged = false;
+        int64_t t_cut = 0;
+        double val_cut = 0.0;
+
+        for (int64_t iter = 0; iter < max_iter; ++iter) {
+            if (!best_cut_1d_impl(n, v_cur.data(), ord, obj, rsc, t_cut, val_cut)) {
+                break;
+            }
+            std::fill(y_cur.begin(), y_cur.end(), 0);
+            for (int64_t k = t_cut; k < n; ++k) y_cur[ord[k]] = 1;
+            // Canonicalize label polarity (y vs ~y) identically to Python packbits(y) <= packbits(~y)
+            if (y_cur[0] == 1) {
+                for (int64_t i = 0; i < n; ++i) y_cur[i] ^= 1;
+            }
+            if (has_prev && y_cur == y_prev) {
+                converged = true;
+                break;
+            }
+            y_prev = y_cur;
+            has_prev = true;
+
+            // v_next = F @ (F^T @ y_right), where y_right[ord[k]] = 1 for k >= t_cut
+            std::fill(fty.begin(), fty.end(), 0.0);
+            for (int64_t k = t_cut; k < n; ++k) {
+                const double* fr = F + (size_t)ord[k] * (size_t)r_F;
+                for (int64_t c = 0; c < r_F; ++c) fty[c] += fr[c];
+            }
+            for (int64_t i = 0; i < n; ++i) {
+                const double* fr = F + (size_t)i * (size_t)r_F;
+                double acc = 0.0;
+                for (int64_t c = 0; c < r_F; ++c) acc += fr[c] * fty[c];
+                v_cur[i] = acc;
+            }
+            double sgn = canonical_odd_sign_c(n, v_cur.data());
+            if (sgn < 0.0) {
+                for (int64_t i = 0; i < n; ++i) v_cur[i] = -v_cur[i];
+            }
+        }
+
+        if (!converged) {
+            scores_out[j] = -std::numeric_limits<double>::infinity();
+            h_out[j] = 0;
+            size_out[j] = 0;
+            return;
+        }
+        int64_t h_j = 0;
+        double ev = donor_valley_evidence_impl(n, D_max, v_cur.data(), d, ord, t_cut, unimodal_denom, h_j);
+        scores_out[j] = ev;
+        h_out[j] = h_j;
+        size_out[j] = t_cut;
+        uint8_t* lout = labels_out + (size_t)j * (size_t)n;
+        std::fill(lout, lout + n, 0);
+        for (int64_t k = 0; k < t_cut; ++k) lout[ord[k]] = 1;
+    };
+
 #ifdef _OPENMP
-    const int64_t available = omp_get_max_threads();
+    const int64_t available = iso_mt::effective_threads();
     // Additional lanes distribute large individual sorts over spare cores.
     const int lanes = static_cast<int>(
         std::min<int64_t>(std::max<int64_t>(1, available / std::max<int64_t>(1, n_dirs)),
                           std::max<int64_t>(1, n / (1 << 17))));
     const int workers = static_cast<int>(std::max<int64_t>(1, std::min<int64_t>(n_dirs * lanes, available)));
 #pragma omp parallel num_threads(workers)
-#endif
     {
         std::vector<double> v_cur, obj, fty(r_F);
         std::vector<int64_t> ord;
         std::vector<uint8_t> y_cur, y_prev;
         RadixScratch rsc;
-#ifdef _OPENMP
-        #if defined(_OPENMP) && (_OPENMP >= 201511)
-    rsc.lanes = lanes;
+#if (_OPENMP >= 201511)
+        rsc.lanes = lanes;
 #else
-    rsc.lanes = 1;
-#endif
+        rsc.lanes = 1;
 #endif
 #pragma omp for schedule(dynamic, 1)
         for (int64_t j = 0; j < n_dirs; ++j) {
-            v_cur.resize(n);y_cur.resize(n);y_prev.resize(n);
-            const double* u0 = U_init + (size_t)j * (size_t)n;
-            std::copy(u0, u0 + n, v_cur.begin());
-            bool has_prev = false;
-            bool converged = false;
-            int64_t t_cut = 0;
-            double val_cut = 0.0;
-
-            for (int64_t iter = 0; iter < max_iter; ++iter) {
-                if (!best_cut_1d_impl(n, v_cur.data(), ord, obj, rsc, t_cut, val_cut)) {
-                    break;
-                }
-                std::fill(y_cur.begin(), y_cur.end(), 0);
-                for (int64_t k = t_cut; k < n; ++k) y_cur[ord[k]] = 1;
-                // Canonicalize label polarity (y vs ~y) identically to Python packbits(y) <= packbits(~y)
-                if (y_cur[0] == 1) {
-                    for (int64_t i = 0; i < n; ++i) y_cur[i] ^= 1;
-                }
-                if (has_prev && y_cur == y_prev) {
-                    converged = true;
-                    break;
-                }
-                y_prev = y_cur;
-                has_prev = true;
-
-                // v_next = F @ (F^T @ y_right), where y_right[ord[k]] = 1 for k >= t_cut
-                std::fill(fty.begin(), fty.end(), 0.0);
-                for (int64_t k = t_cut; k < n; ++k) {
-                    const double* fr = F + (size_t)ord[k] * (size_t)r_F;
-                    for (int64_t c = 0; c < r_F; ++c) fty[c] += fr[c];
-                }
-                for (int64_t i = 0; i < n; ++i) {
-                    const double* fr = F + (size_t)i * (size_t)r_F;
-                    double acc = 0.0;
-                    for (int64_t c = 0; c < r_F; ++c) acc += fr[c] * fty[c];
-                    v_cur[i] = acc;
-                }
-                double sgn = canonical_odd_sign_c(n, v_cur.data());
-                if (sgn < 0.0) {
-                    for (int64_t i = 0; i < n; ++i) v_cur[i] = -v_cur[i];
-                }
-            }
-
-            if (!converged) {
-                scores_out[j] = -std::numeric_limits<double>::infinity();
-                h_out[j] = 0;
-                size_out[j] = 0;
-                continue;
-            }
-            int64_t h_j = 0;
-            double ev = donor_valley_evidence_impl(n, D_max, v_cur.data(), d, ord, t_cut, unimodal_denom, h_j);
-            scores_out[j] = ev;
-            h_out[j] = h_j;
-            size_out[j] = t_cut;
-            uint8_t* lout = labels_out + (size_t)j * (size_t)n;
-            std::fill(lout, lout + n, 0);
-            for (int64_t k = 0; k < t_cut; ++k) lout[ord[k]] = 1;
+            run_dir(j, v_cur, obj, fty, ord, y_cur, y_prev, rsc);
         }
     }
+#else
+    if (n_dirs <= 0) return;
+    if (n_dirs == 1) {
+        std::vector<double> v_cur, obj, fty(r_F);
+        std::vector<int64_t> ord;
+        std::vector<uint8_t> y_cur, y_prev;
+        RadixScratch rsc;
+        const int64_t available = iso_mt::effective_threads();
+        rsc.lanes = (available > 1)
+            ? static_cast<int>(std::min<int64_t>(available, std::max<int64_t>(1, n / (1 << 17))))
+            : 1;
+        run_dir(0, v_cur, obj, fty, ord, y_cur, y_prev, rsc);
+    } else {
+        iso_mt::parallel_region_dynamic(n_dirs, 1, [&](int /*tid*/, int /*nt*/, auto&& next_range) {
+            std::vector<double> v_cur, obj, fty(r_F);
+            std::vector<int64_t> ord;
+            std::vector<uint8_t> y_cur, y_prev;
+            RadixScratch rsc;
+            rsc.lanes = 1;
+            int64_t jlo = 0, jhi = 0;
+            while (next_range(jlo, jhi)) {
+                for (int64_t j = jlo; j < jhi; ++j) {
+                    run_dir(j, v_cur, obj, fty, ord, y_cur, y_prev, rsc);
+                }
+            }
+        });
+    }
+#endif
 }
 
 
@@ -3307,11 +3977,11 @@ ISOCLINE_API void pair1d_eb_qda_vote_c(
     int64_t* s_out            // (N,)
 ) {
     const double inv_dp = (d_perp > 0) ? (1.0 / (double)d_perp) : 0.0;
-    #pragma omp parallel
-    {
+    iso_mt::parallel_region_static(N, 64, [&](int /*tid*/, int /*nt*/, auto&& next_range) {
         std::vector<double> wins((size_t)K, 0.0);
-        #pragma omp for schedule(static)
-        for (int64_t i = 0; i < N; ++i) {
+        int64_t ilo = 0, ihi = 0;
+        while (next_range(ilo, ihi)) {
+        for (int64_t i = ilo; i < ihi; ++i) {
             std::fill(wins.begin(), wins.end(), 0.0);
             const double* p_row = P_all + (size_t)i * (size_t)n_pairs;
             const double* s2p_row = S2_par ? (S2_par + (size_t)i * (size_t)n_pairs) : nullptr;
@@ -3340,7 +4010,8 @@ ISOCLINE_API void pair1d_eb_qda_vote_c(
             }
             s_out[i] = (int64_t)best_k;
         }
-    }
+        }
+    });
 }
 
 } // extern "C"
@@ -3371,8 +4042,7 @@ static void csr_weighted_leaf_sum_impl(
         int k = (int)leaf[i];
         if (k >= 0 && k < K) l_rows[(size_t)(l_cur[(size_t)k]++)] = i;
     }
-    #pragma omp parallel for schedule(dynamic, 1)
-    for (int k = 0; k < K; ++k) {
+    iso_mt::parallel_for_dynamic(K, 1, [&](int64_t k) {
         double* ok = out + (size_t)k * (size_t)G;
         for (int64_t g = 0; g < G; ++g) ok[g] = 0.0;
         int64_t r0 = l_ptr[(size_t)k], r1 = l_ptr[(size_t)k + 1];
@@ -3386,7 +4056,7 @@ static void csr_weighted_leaf_sum_impl(
                 if (g >= 0 && g < G) ok[g] += wi * (double)data[p];
             }
         }
-    }
+    });
 }
 
 extern "C" {
@@ -3456,8 +4126,7 @@ static void csr_accum_disp_tile_impl(
             d_rows[(size_t)(d_cur[(size_t)d]++)] = i;
         }
     }
-    #pragma omp parallel for schedule(dynamic, 1)
-    for (int d = 0; d < D; ++d) {
+    iso_mt::parallel_for_dynamic(D, 1, [&](int64_t d) {
         int64_t r0 = d_ptr[(size_t)d], r1 = d_ptr[(size_t)d + 1];
         for (int64_t rr = r0; rr < r1; ++rr) {
             int64_t i = d_rows[(size_t)rr];
@@ -3476,7 +4145,7 @@ static void csr_accum_disp_tile_impl(
                 }
             }
         }
-    }
+    });
 }
 
 extern "C" {
@@ -3530,13 +4199,12 @@ extern "C" ISOCLINE_API void umi_rows_c(
 ) {
     if (n <= 0) return;
     const int64_t origin = ptr[0];
-    #pragma omp parallel for schedule(static)
-    for (int64_t i = 0; i < n; ++i) {
+    iso_mt::parallel_for_static(n, [&](int64_t i) {
         const int64_t a = ptr[i] - origin, b = ptr[i+1] - origin;
         if (a >= b) {
             if (scratch) steps[i] = 0.;
             if (fractions) fractions[i] = 0.;
-            continue;
+            return;
         }
         if (scratch) {
             double* v = scratch + a;
@@ -3593,7 +4261,7 @@ extern "C" ISOCLINE_API void umi_rows_c(
                 }
             }
         }
-    }
+    }, 64);
 }
 
 // One workspace per gene tile. All pointer arguments are held by the Python
@@ -3728,13 +4396,10 @@ extern "C" ISOCLINE_API void pql_finish_c(const PqlTile* t) { t->finish(); }
 // Mirror the caller's native worker budget. Restrict nested native loops only
 // on temporary worker threads, never on the calling Python thread.
 extern "C" ISOCLINE_API int pql_workers_c() {
-#ifdef _OPENMP
-    return std::min(omp_get_num_procs(), omp_get_max_threads());
-#else
-    return 1;
-#endif
+    return iso_mt::pql_workers();
 }
 extern "C" ISOCLINE_API void pql_worker_init_c() {
+    iso_mt::set_thread_cap(1);
 // MSVC OpenMP 2.0 omp_set_num_threads() is process-global rather than thread-local;
 // pql_*_c kernels contain no OpenMP pragmas, so skip on _MSC_VER to avoid clobbering caller threads.
 #if defined(_OPENMP) && !defined(_MSC_VER)
@@ -3796,8 +4461,7 @@ struct RowPage {
 extern "C" ISOCLINE_API void iso_window_project(int64_t n, int64_t width, const RowPage *page,
                                                 const int64_t *selected, const double *m,
                                                 double *out) {
-#pragma omp parallel for schedule(static)
-    for (int64_t i = 0; i < n; ++i) {
+    iso_mt::parallel_for_static(n, [&](int64_t i) {
         const int64_t r = selected ? selected[i] : i;
         double *z = out + i * width;
         std::fill(z, z + width, 0.0);
@@ -3806,7 +4470,7 @@ extern "C" ISOCLINE_API void iso_window_project(int64_t n, int64_t width, const 
             for (int64_t b = 0; b < width; ++b)
                 z[b] += x * v[b];
         });
-    }
+    }, 64);
 }
 
 // Append ascending strips, preserving the exact order of each row. A strip
@@ -3840,11 +4504,11 @@ extern "C" ISOCLINE_API void iso_window_moments(int64_t n, int64_t g, int64_t ro
     for (int64_t r = 0; r < n; ++r)
         if (d[r] >= 0)
             a[next[d[r]]++] = r;
-#pragma omp parallel
-    {
+    iso_mt::parallel_region_static(don, 1, [&](int /*tid*/, int /*nt*/, auto&& next_range) {
         std::vector<double> scratch(3 * g);
-#pragma omp for schedule(static)
-        for (int64_t j = 0; j < don; ++j) {
+        int64_t jlo = 0, jhi = 0;
+        while (next_range(jlo, jhi)) {
+        for (int64_t j = jlo; j < jhi; ++j) {
             if (!rows) {
                 for (int64_t i = pos[j]; i < pos[j + 1]; ++i) {
                     const int64_t r = a[i];
@@ -3883,7 +4547,8 @@ extern "C" ISOCLINE_API void iso_window_moments(int64_t n, int64_t g, int64_t ro
                 }
             }
         }
-    }
+        }
+    });
 }
 
 // A directed star is stored twice, once at each endpoint. All reductions keep
@@ -3906,13 +4571,18 @@ int64_t star_winner(int64_t n, int64_t k, int64_t g, int64_t m, int64_t dp, int6
         q[e] = {
             a, b, par[e], par[e + m], par[e + 2 * m], par[e + 3 * m], par[e + 4 * m], par[e + 5 * m]};
     }
-    int64_t total_stars = 0;
-#pragma omp parallel reduction(+ : total_stars)
-    {
+    struct alignas(128) StarCount {
+        int64_t val = 0;
+    };
+    const int nw_stars = iso_mt::plan_workers(n, 64);
+    std::vector<StarCount> star_counts(static_cast<size_t>(std::max(nw_stars, 1)));
+    iso_mt::parallel_region_static(n, 64, [&](int tid, int /*nt*/, auto&& next_range) {
         std::vector<double> score(k, 0.), sum(k, 0.);
         std::vector<int64_t> left(k);
-#pragma omp for schedule(static)
-        for (int64_t i = 0; i < n; ++i) {
+        int64_t local_stars = 0;
+        int64_t ilo = 0, ihi = 0;
+        while (next_range(ilo, ihi)) {
+        for (int64_t i = ilo; i < ihi; ++i) {
             std::fill(score.begin(), score.end(), 0.);
             left = degree;
             const double *dist = D2 + i * k;
@@ -3937,7 +4607,7 @@ int64_t star_winner(int64_t n, int64_t k, int64_t g, int64_t m, int64_t dp, int6
                     output[i] = best;
                     break;
                 }
-                total_stars++;
+                local_stars++;
                 std::fill(sum.begin(), sum.end(), 0.);
                 const double *star = stars + best * g * k;
                 for (int64_t z = ptr[row]; z < ptr[row + 1]; ++z) {
@@ -3963,7 +4633,11 @@ int64_t star_winner(int64_t n, int64_t k, int64_t g, int64_t m, int64_t dp, int6
                 left[best] = 0;
             }
         }
-    }
+        }
+        star_counts[static_cast<size_t>(tid)].val = local_stars;
+    }, nw_stars);
+    int64_t total_stars = 0;
+    for (int t = 0; t < nw_stars; ++t) total_stars += star_counts[static_cast<size_t>(t)].val;
     return total_stars;
 }
 } // namespace
@@ -4010,46 +4684,74 @@ iso_reduce_counts(int64_t G, int64_t K, int64_t D, int64_t pass, int64_t span, i
                   int64_t low, const RowPage *pages, const int64_t *begin, const int64_t *rows,
                   const double *ell, const double *L, const uint8_t *valid, uint32_t *C, double *Q,
                   double *T, double *amp, int64_t *seen, int64_t *occ, double *rss) {
+    if (G <= 0 || K <= 0 || D <= 0)
+        return;
     auto page = [&](int64_t i) -> const RowPage & { return pages[(start + i) / span - low]; };
     if (!pass) {
-// Donor and stratum labels have been stably bucketed on entry.
-#pragma omp parallel
-        {
-            std::vector<uint64_t> s2(G), nnz(G);
-#pragma omp for schedule(dynamic, 1)
-            for (int64_t h = 0; h < K * D; h++) {
-                uint32_t *c = C + h * G;
-                for (int64_t z = begin[h]; z < begin[h + 1]; ++z) {
-                    int64_t i = rows[z];
-                    page(i).visit((start + i) % span, [&](int64_t g, uint64_t x) {
-                        c[g] += static_cast<uint32_t>(x);
-                        s2[g] += x * x;
-                        nnz[g]++;
-                    });
+        // Donor and stratum labels have been stably bucketed on entry.
+        // Accumulate exact uint64_t per-worker s2/nnz and reduce in integer arithmetic
+        // before a single double add per gene: 100% deterministic across thread counts
+        // and scheduling order (zero critical section, exact even if amp[g] >= 2^53).
+        const int64_t KD = K * D;
+        const int nw = iso_mt::plan_workers(KD, 1);
+        if (nw <= 0)
+            return;
+        std::vector<std::vector<uint64_t>> all_s2(amp ? static_cast<size_t>(nw) : 0);
+        std::vector<std::vector<uint64_t>> all_nnz(seen ? static_cast<size_t>(nw) : 0);
+        iso_mt::parallel_region_dynamic(KD, 1, [&](int tid, int /*nt*/, auto&& next_range) {
+            uint64_t *s2_ptr = nullptr;
+            uint64_t *nnz_ptr = nullptr;
+            if (amp) {
+                all_s2[static_cast<size_t>(tid)].assign(static_cast<size_t>(G), 0);
+                s2_ptr = all_s2[static_cast<size_t>(tid)].data();
+            }
+            if (seen) {
+                all_nnz[static_cast<size_t>(tid)].assign(static_cast<size_t>(G), 0);
+                nnz_ptr = all_nnz[static_cast<size_t>(tid)].data();
+            }
+            int64_t hlo = 0, hhi = 0;
+            while (next_range(hlo, hhi)) {
+                for (int64_t h = hlo; h < hhi; ++h) {
+                    uint32_t *c = C + h * G;
+                    for (int64_t z = begin[h]; z < begin[h + 1]; ++z) {
+                        int64_t i = rows[z];
+                        page(i).visit((start + i) % span, [&](int64_t g, uint64_t x) {
+                            c[g] += static_cast<uint32_t>(x);
+                            if (s2_ptr) s2_ptr[g] += x * x;
+                            if (nnz_ptr) nnz_ptr[g]++;
+                        });
+                    }
                 }
             }
-            if (amp || seen) {
-#pragma omp critical(isocline_amp)
-                {
-                    if (amp) {
-                        for (int64_t g = 0; g < G; ++g)
-                            amp[g] += static_cast<double>(s2[g]);
-                    }
-                    if (seen) {
-                        for (int64_t g = 0; g < G; ++g)
-                            seen[g] += static_cast<int64_t>(nnz[g]);
-                    }
+        }, nw);
+        if (amp) {
+            iso_mt::parallel_for_static(G, [&](int64_t g) {
+                uint64_t tot = 0;
+                for (int t = 0; t < nw; ++t) {
+                    const auto &v = all_s2[static_cast<size_t>(t)];
+                    if (!v.empty()) tot += v[static_cast<size_t>(g)];
                 }
-            }
+                amp[g] += static_cast<double>(tot);
+            }, 256);
+        }
+        if (seen) {
+            iso_mt::parallel_for_static(G, [&](int64_t g) {
+                uint64_t tot = 0;
+                for (int t = 0; t < nw; ++t) {
+                    const auto &v = all_nnz[static_cast<size_t>(t)];
+                    if (!v.empty()) tot += v[static_cast<size_t>(g)];
+                }
+                seen[g] += static_cast<int64_t>(tot);
+            }, 256);
         }
     } else {
         if (!valid)
             return;
-#pragma omp parallel
-        {
+        iso_mt::parallel_region_dynamic(K, 1, [&](int /*tid*/, int /*nt*/, auto&& next_range) {
             std::vector<uint64_t> q(G), t(G);
-#pragma omp for schedule(dynamic, 1)
-            for (int64_t k = 0; k < K; ++k) {
+            int64_t klo = 0, khi = 0;
+            while (next_range(klo, khi)) {
+            for (int64_t k = klo; k < khi; ++k) {
                 double *r = rss ? (rss + k * G) : nullptr;
                 int64_t *n = occ ? (occ + k * G) : nullptr;
                 for (int64_t b = k * D; b < (k + 1) * D; ++b) {
@@ -4083,7 +4785,8 @@ iso_reduce_counts(int64_t G, int64_t K, int64_t D, int64_t pass, int64_t span, i
                     }
                 }
             }
-        }
+            }
+        });
     }
 }
 
@@ -4092,25 +4795,24 @@ iso_reduce_counts(int64_t G, int64_t K, int64_t D, int64_t pass, int64_t span, i
 extern "C" ISOCLINE_API void iso_level_contraction(int64_t n, int64_t g, const RowPage *page,
                                                    const int32_t *column, const double *coef,
                                                    double *out) {
-#pragma omp parallel for schedule(static)
-    for (int64_t i = 0; i < n; ++i) {
+    iso_mt::parallel_for_static(n, [&](int64_t i) {
         int col = column[i];
         if (col < 0)
-            continue;
+            return;
         const auto *a = coef + int64_t(col) * g;
         double t = 0.;
         page->visit(i, [&](int64_t j, uint64_t x) { t += x * a[j]; });
         out[i] = t;
-    }
+    }, 64);
 }
 extern "C" ISOCLINE_API void iso_leaf_signal(int64_t g, int64_t k, int64_t span, int64_t start,
                                              int64_t low, const RowPage *pages, const int64_t *begin,
                                              const int64_t *rows, const double *weight, double *out) {
-#pragma omp parallel
-    {
+    iso_mt::parallel_region_dynamic(k, 1, [&](int /*tid*/, int /*nt*/, auto&& next_range) {
         std::vector<double> partial(g);
-#pragma omp for schedule(dynamic, 1)
-        for (int64_t j = 0; j < k; ++j) {
+        int64_t jlo = 0, jhi = 0;
+        while (next_range(jlo, jhi)) {
+        for (int64_t j = jlo; j < jhi; ++j) {
             std::fill(partial.begin(), partial.end(), 0.);
             for (int64_t z = begin[j]; z < begin[j + 1]; ++z) {
                 int64_t i = start + rows[z];
@@ -4121,7 +4823,8 @@ extern "C" ISOCLINE_API void iso_leaf_signal(int64_t g, int64_t k, int64_t span,
             for (int64_t l = 0; l < g; ++l)
                 out[g * j + l] += partial[l];
         }
-    }
+        }
+    });
 }
 
 namespace {
@@ -4242,32 +4945,27 @@ extern "C" ISOCLINE_API void iso_line_gram(int64_t frames, int64_t g, int64_t wi
                                            const int64_t *spans, const double *w, const double *m,
                                            double *part, double *result) {
     const int64_t stride = g * width;
-#pragma omp parallel
-    {
-#pragma omp for schedule(static)
-        for (int64_t f = 0; f < frames; ++f) {
-            const int64_t w_off = spans[4 * f];
-            const int64_t p_row = spans[4 * f + 1];
-            const int64_t nrows = spans[4 * f + 2];
-            const int64_t pidx = spans[4 * f + 3];
-            auto *a = part + f * stride;
-            if (init)
-                std::fill(a, a + stride, 0.0);
-            if (nrows <= 0)
-                continue;
-            const auto &page = pages[pidx];
-            auto run = pick_gram(width, page.stride);
-            run(page, p_row, nrows, width, w + w_off, m, a);
-        }
-        if (reduce) {
-#pragma omp for schedule(static)
-            for (int64_t j = 0; j < stride; ++j) {
-                auto z = result[j];
-                for (int64_t f = 0; f < frames; ++f)
-                    z += part[f * stride + j];
-                result[j] = z;
-            }
-        }
+    iso_mt::parallel_for_static(frames, [&](int64_t f) {
+        const int64_t w_off = spans[4 * f];
+        const int64_t p_row = spans[4 * f + 1];
+        const int64_t nrows = spans[4 * f + 2];
+        const int64_t pidx = spans[4 * f + 3];
+        auto *a = part + f * stride;
+        if (init)
+            std::fill(a, a + stride, 0.0);
+        if (nrows <= 0)
+            return;
+        const auto &page = pages[pidx];
+        auto run = pick_gram(width, page.stride);
+        run(page, p_row, nrows, width, w + w_off, m, a);
+    });
+    if (reduce) {
+        iso_mt::parallel_for_static(stride, [&](int64_t j) {
+            auto z = result[j];
+            for (int64_t f = 0; f < frames; ++f)
+                z += part[f * stride + j];
+            result[j] = z;
+        }, 256);
     }
 }
 
@@ -4330,7 +5028,7 @@ static inline double iso_f_logsf_scalar(double f, double d1, double d2) {
     if (omx <= 0.0) return 0.0;
     const double a = 0.5 * d2;
     const double b = 0.5 * d1;
-    const double log_bt = std::lgamma(a + b) - std::lgamma(a) - std::lgamma(b)
+    const double log_bt = _safe_lgamma(a + b) - _safe_lgamma(a) - _safe_lgamma(b)
                         + a * std::log(x) + b * std::log(omx);
     if (x < (a + 1.0) / (a + b + 2.0)) {
         const double cf = iso_betacf(a, b, x);
@@ -4354,7 +5052,7 @@ static inline double iso_gammainc_p(double a, double y) {
             s += del;
             if (std::abs(del) < std::abs(s) * 1e-15) break;
         }
-        return s * std::exp(-y + a * std::log(y) - std::lgamma(a));
+        return s * std::exp(-y + a * std::log(y) - _safe_lgamma(a));
     } else {
         double b = y + 1.0 - a, c = 1e300, d = 1.0 / b, h = d;
         for (int i = 1; i < 400; ++i) {
@@ -4369,7 +5067,7 @@ static inline double iso_gammainc_p(double a, double y) {
             h *= dl;
             if (std::abs(dl - 1.0) < 1e-15) break;
         }
-        return 1.0 - std::exp(-y + a * std::log(y) - std::lgamma(a)) * h;
+        return 1.0 - std::exp(-y + a * std::log(y) - _safe_lgamma(a)) * h;
     }
 }
 
@@ -4382,7 +5080,7 @@ static inline double iso_chi2_ppf_half(double df) {
     } else {
         y = std::max(0.5 * std::pow(0.5 * std::tgamma(a + 1.0), 1.0 / a), 1e-15);
     }
-    const double lg = std::lgamma(a);
+    const double lg = _safe_lgamma(a);
     for (int it = 0; it < 16; ++it) {
         const double p = iso_gammainc_p(a, y);
         const double err = p - 0.5;
@@ -4398,7 +5096,7 @@ static inline double iso_f_ppf_half(double d1, double d2) {
     const double a = 0.5 * d2, b = 0.5 * d1;
     const double f0 = (iso_chi2_ppf_half(d1) / d1) / (iso_chi2_ppf_half(d2) / d2);
     double x = std::clamp(d2 / (d2 + d1 * f0), 1e-12, 1.0 - 1e-12);
-    const double lbeta = std::lgamma(a) + std::lgamma(b) - std::lgamma(a + b);
+    const double lbeta = _safe_lgamma(a) + _safe_lgamma(b) - _safe_lgamma(a + b);
     for (int it = 0; it < 16; ++it) {
         const double omx = 1.0 - x;
         const double log_bt = -lbeta + a * std::log(x) + b * std::log(omx);
@@ -4432,12 +5130,11 @@ ISOCLINE_API void smyth_eb_f_med_c(
     double* f_med_out
 ) {
     if (n_u <= 0 || !df_u) return;
-    #pragma omp parallel for schedule(static)
-    for (int64_t i = 0; i < n_u; ++i) {
+    iso_mt::parallel_for_static(n_u, [&](int64_t i) {
         const double df = std::max(df_u[i], 1e-6);
         if (chi2_med_out) chi2_med_out[i] = iso_chi2_ppf_half(df);
         if (do_f_med && f_med_out) f_med_out[i] = iso_f_ppf_half(df, d0_global);
-    }
+    }, 16);
 }
 
 ISOCLINE_API void smyth_eb_f_logsf_c(
@@ -4448,10 +5145,9 @@ ISOCLINE_API void smyth_eb_f_logsf_c(
     double* log_p_out
 ) {
     if (n <= 0 || !fr_v || !df_v || !log_p_out) return;
-    #pragma omp parallel for schedule(static)
-    for (int64_t i = 0; i < n; ++i) {
+    iso_mt::parallel_for_static(n, [&](int64_t i) {
         log_p_out[i] = iso_f_logsf_scalar(fr_v[i], df_v[i], d0_global);
-    }
+    }, 64);
 }
 
 ISOCLINE_API void smyth_eb_robust_bisect_c(
@@ -4465,15 +5161,14 @@ ISOCLINE_API void smyth_eb_robust_bisect_c(
     if (n_out <= 0 || !fr_o || !df_o || !lpe_o || !d0_sol_out) return;
     const double log_01 = std::log(0.1);
     const double log_d0 = std::log(std::max(d0_global, 0.1));
-    #pragma omp parallel for schedule(dynamic, 32)
-    for (int64_t i = 0; i < n_out; ++i) {
+    iso_mt::parallel_for_dynamic(n_out, 32, [&](int64_t i) {
         const double fr = fr_o[i];
         const double df = df_o[i];
         const double lpe = lpe_o[i];
         const double lsf_lo = iso_f_logsf_scalar(fr, df, 0.1);
         if (lsf_lo < lpe) {
             d0_sol_out[i] = 0.0;
-            continue;
+            return;
         }
         double lo = log_01;
         double hi = log_d0;
@@ -4484,7 +5179,7 @@ ISOCLINE_API void smyth_eb_robust_bisect_c(
             else lo = mid;
         }
         d0_sol_out[i] = std::min(d0_global, std::exp(0.5 * (lo + hi)));
-    }
+    });
 }
 
 ISOCLINE_API void f_sf_vec_c(
@@ -4495,8 +5190,7 @@ ISOCLINE_API void f_sf_vec_c(
     double* p_out
 ) {
     if (n <= 0 || !F_stat || !df2 || !p_out) return;
-    #pragma omp parallel for schedule(static)
-    for (int64_t i = 0; i < n; ++i) {
+    iso_mt::parallel_for_static(n, [&](int64_t i) {
         const double f = F_stat[i];
         const double d2 = df2[i];
         if (!std::isfinite(q_df1) || q_df1 <= 0.0 || !std::isfinite(d2) || d2 <= 0.0 || std::isnan(f)) {
@@ -4509,7 +5203,7 @@ ISOCLINE_API void f_sf_vec_c(
             const double lp = iso_f_logsf_scalar(f, q_df1, d2);
             p_out[i] = std::clamp(std::isfinite(lp) ? std::exp(lp) : 0.0, 0.0, 1.0);
         }
-    }
+    }, 64);
 }
 
 ISOCLINE_API void sym_cmr_em_c(
@@ -4554,28 +5248,27 @@ ISOCLINE_API void sym_cmr_em_c(
     double delta = delta_init;
     double curv = 0.0;
 
-    int max_t = 1;
-#ifdef _OPENMP
-    max_t = std::max(1, omp_get_max_threads());
-#endif
-    // Deterministic per-thread reduction buffers (10 slots per thread: s_r0, s_curv, s_num, s_pi[7])
-    std::vector<double> tbuf((size_t)max_t * 10, 0.0);
+    // Fixed deterministic 64-block partitioning + 128B cache-line alignment:
+    // 100% bit-identical FP reduction across 1, 2, 4, 8, 12, ... threads!
+    // Cap active workers to >=4096 rows/worker so EM micro-barriers stay compute-bound
+    // while keeping grain=1 across the 64 blocks for fine-grained work-stealing.
+    const int n_blk = static_cast<int>(std::min<int64_t>(n, 64));
+    const int64_t blk_base = n / n_blk;
+    const int64_t blk_rem = n % n_blk;
+    const int nw_cap = iso_mt::plan_workers(n, 4096);
+    struct alignas(128) SymCmrBlock {
+        double v[10];
+    };
+    std::vector<SymCmrBlock> bbuf(static_cast<size_t>(n_blk));
 
     for (int it = 0; it < n_iter; ++it) {
         double bs_pi[7];
         for (int k = 0; k < 7; ++k) bs_pi[k] = base_scale[k] * pi_sym[k];
         const double pi0_c = pi0 * inv_r2pi;
-        std::fill(tbuf.begin(), tbuf.end(), 0.0);
 
-        #pragma omp parallel
-        {
-            int tid = 0, nt = 1;
-#ifdef _OPENMP
-            tid = omp_get_thread_num();
-            nt = omp_get_num_threads();
-#endif
-            const int64_t lo = (n * tid) / nt;
-            const int64_t hi = (n * (tid + 1)) / nt;
+        iso_mt::parallel_for_static(n_blk, [&](int64_t b) {
+            const int64_t lo = b * blk_base + std::min<int64_t>(b, blk_rem);
+            const int64_t hi = lo + blk_base + (b < blk_rem ? 1 : 0);
             double s_r0 = 0.0, s_curv = 0.0, s_num = 0.0;
             double s_pi[7] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
             for (int64_t i = lo; i < hi; ++i) {
@@ -4604,15 +5297,15 @@ ISOCLINE_API void sym_cmr_em_c(
                 s_curv += wg;
                 s_num += wg * bd;
             }
-            double* dst = tbuf.data() + (size_t)tid * 10;
+            double* dst = bbuf[static_cast<size_t>(b)].v;
             dst[0] = s_r0; dst[1] = s_curv; dst[2] = s_num;
             for (int k = 0; k < 7; ++k) dst[3 + k] = s_pi[k];
-        }
+        }, 1, nw_cap);
 
         double s_r0 = 0.0, s_curv = 0.0, s_num = 0.0;
         double s_pi[7] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
-        for (int t = 0; t < max_t; ++t) {
-            const double* src = tbuf.data() + (size_t)t * 10;
+        for (int b = 0; b < n_blk; ++b) {
+            const double* src = bbuf[static_cast<size_t>(b)].v;
             s_r0 += src[0]; s_curv += src[1]; s_num += src[2];
             for (int k = 0; k < 7; ++k) s_pi[k] += src[3 + k];
         }
@@ -4642,20 +5335,13 @@ ISOCLINE_API void sym_cmr_em_c(
         if (std::abs(step) < 1e-11 && std::abs(pi0 - pi0_prev) < 1e-9 && max_dp < 1e-9) break;
     }
 
-    // Final log-likelihood (deterministic thread sum)
+    // Final log-likelihood (canonical fixed-block reduction)
     double bs_pi[7];
     for (int k = 0; k < 7; ++k) bs_pi[k] = base_scale[k] * pi_sym[k];
     const double pi0_c = pi0 * inv_r2pi;
-    std::fill(tbuf.begin(), tbuf.end(), 0.0);
-    #pragma omp parallel
-    {
-        int tid = 0, nt = 1;
-#ifdef _OPENMP
-        tid = omp_get_thread_num();
-        nt = omp_get_num_threads();
-#endif
-        const int64_t lo = (n * tid) / nt;
-        const int64_t hi = (n * (tid + 1)) / nt;
+    iso_mt::parallel_for_static(n_blk, [&](int64_t b) {
+        const int64_t lo = b * blk_base + std::min<int64_t>(b, blk_rem);
+        const int64_t hi = lo + blk_base + (b < blk_rem ? 1 : 0);
         double s_ll = 0.0;
         for (int64_t i = lo; i < hi; ++i) {
             const double z = (bv[i] + delta) * inv_s[i];
@@ -4669,10 +5355,10 @@ ISOCLINE_API void sym_cmr_em_c(
             if (den < 1e-300) den = 1e-300;
             s_ll += wv[i] * (std::log(den) - std::log(sv[i]));
         }
-        tbuf[(size_t)tid * 10] = s_ll;
-    }
+        bbuf[static_cast<size_t>(b)].v[0] = s_ll;
+    }, 1, nw_cap);
     double ll = 0.0;
-    for (int t = 0; t < max_t; ++t) ll += tbuf[(size_t)t * 10];
+    for (int b = 0; b < n_blk; ++b) ll += bbuf[static_cast<size_t>(b)].v[0];
     *delta_out = delta; *curv_out = curv; *pi0_out = pi0; *ll_out = ll;
 }
 
@@ -4684,28 +5370,30 @@ ISOCLINE_API void ash_squarem_c(
     double* pi_out        // (M_col,)
 ) {
     if (n_v <= 0 || M_col <= 0 || !L_mat || !pi_out) return;
-    int max_t = 1;
-#ifdef _OPENMP
-    max_t = std::max(1, omp_get_max_threads());
-#endif
+    // Fixed deterministic 64-block partitioning + 128B-padded gradient stride:
+    // 100% bit-identical FP reduction across 1, 2, 4, 8, 12, ... threads & zero false sharing!
+    // Work per row scales as ~(M_col + 16) due to per-row log(d) + 1/d overhead;
+    // cap active workers to ~160k row-ops/worker while keeping grain=1 for work-stealing.
+    const int n_blk = static_cast<int>(std::min<int64_t>(n_v, 64));
+    const int64_t blk_base = n_v / n_blk;
+    const int64_t blk_rem = n_v % n_blk;
+    const int64_t ash_row_grain = std::max<int64_t>(1, 163840 / (M_col + 16));
+    const int nw_cap = iso_mt::plan_workers(n_v, ash_row_grain);
+    const size_t grad_stride = (static_cast<size_t>(M_col) + 15u) & ~size_t(15u); // 128B aligned
     const double inv_nv10 = 1.0 / ((double)n_v + 10.0);
     std::vector<double> pi(M_col, (M_col > 1) ? (0.5 / (double)(M_col - 1)) : 1.0);
     pi[0] = (M_col > 1) ? 0.5 : 1.0;
     std::vector<double> p1(M_col), p2(M_col), p_acc(M_col), p_try(M_col), grad(M_col);
-    std::vector<double> tgrad((size_t)max_t * (size_t)M_col, 0.0);
-    std::vector<double> tll((size_t)max_t, 0.0);
+    std::vector<double> bgrad(static_cast<size_t>(n_blk) * grad_stride, 0.0);
+    struct alignas(128) AlignedDouble {
+        double val;
+    };
+    std::vector<AlignedDouble> bll(static_cast<size_t>(n_blk));
 
     auto eval_ll = [&](const std::vector<double>& pin) -> double {
-        std::fill(tll.begin(), tll.end(), 0.0);
-        #pragma omp parallel
-        {
-            int tid = 0, nt = 1;
-#ifdef _OPENMP
-            tid = omp_get_thread_num();
-            nt = omp_get_num_threads();
-#endif
-            const int64_t lo = (n_v * tid) / nt;
-            const int64_t hi = (n_v * (tid + 1)) / nt;
+        iso_mt::parallel_for_static(n_blk, [&](int64_t b) {
+            const int64_t lo = b * blk_base + std::min<int64_t>(b, blk_rem);
+            const int64_t hi = lo + blk_base + (b < blk_rem ? 1 : 0);
             double s = 0.0;
             for (int64_t i = lo; i < hi; ++i) {
                 const double* row = L_mat + (size_t)i * (size_t)M_col;
@@ -4714,26 +5402,19 @@ ISOCLINE_API void ash_squarem_c(
                 if (d < 1e-300) d = 1e-300;
                 s += std::log(d);
             }
-            tll[tid] = s;
-        }
+            bll[static_cast<size_t>(b)].val = s;
+        }, 1, nw_cap);
         double ll = 10.0 * std::log(std::max(pin[0], 1e-300));
-        for (int t = 0; t < max_t; ++t) ll += tll[t];
+        for (int b = 0; b < n_blk; ++b) ll += bll[static_cast<size_t>(b)].val;
         return ll;
     };
 
     auto em_step = [&](const std::vector<double>& pin, std::vector<double>& pout, double& ll_o, double& gap_o) {
-        std::fill(tgrad.begin(), tgrad.end(), 0.0);
-        std::fill(tll.begin(), tll.end(), 0.0);
-        #pragma omp parallel
-        {
-            int tid = 0, nt = 1;
-#ifdef _OPENMP
-            tid = omp_get_thread_num();
-            nt = omp_get_num_threads();
-#endif
-            const int64_t lo = (n_v * tid) / nt;
-            const int64_t hi = (n_v * (tid + 1)) / nt;
-            double* gl = tgrad.data() + (size_t)tid * (size_t)M_col;
+        iso_mt::parallel_for_static(n_blk, [&](int64_t b) {
+            const int64_t lo = b * blk_base + std::min<int64_t>(b, blk_rem);
+            const int64_t hi = lo + blk_base + (b < blk_rem ? 1 : 0);
+            double* gl = bgrad.data() + static_cast<size_t>(b) * grad_stride;
+            std::fill(gl, gl + M_col, 0.0);
             double s_ll = 0.0;
             for (int64_t i = lo; i < hi; ++i) {
                 const double* row = L_mat + (size_t)i * (size_t)M_col;
@@ -4744,13 +5425,13 @@ ISOCLINE_API void ash_squarem_c(
                 const double inv_d = 1.0 / d;
                 for (int64_t m = 0; m < M_col; ++m) gl[m] += row[m] * inv_d;
             }
-            tll[tid] = s_ll;
-        }
+            bll[static_cast<size_t>(b)].val = s_ll;
+        }, 1, nw_cap);
         ll_o = 10.0 * std::log(std::max(pin[0], 1e-300));
-        for (int t = 0; t < max_t; ++t) ll_o += tll[t];
+        for (int b = 0; b < n_blk; ++b) ll_o += bll[static_cast<size_t>(b)].val;
         for (int64_t m = 0; m < M_col; ++m) {
             double s = 0.0;
-            for (int t = 0; t < max_t; ++t) s += tgrad[(size_t)t * (size_t)M_col + (size_t)m];
+            for (int b = 0; b < n_blk; ++b) s += bgrad[static_cast<size_t>(b) * grad_stride + static_cast<size_t>(m)];
             grad[m] = s;
         }
         double gmax = grad[0] + (10.0 / std::max(pin[0], 1e-300));
@@ -4816,11 +5497,11 @@ ISOCLINE_API void row_medians_c(
     double* out
 ) {
     if (D <= 0 || G <= 0 || !W_dg || !out) return;
-    #pragma omp parallel
-    {
+    iso_mt::parallel_region_static(D, 1, [&](int /*tid*/, int /*nt*/, auto&& next_range) {
         std::vector<double> buf((size_t)G);
-        #pragma omp for schedule(static)
-        for (int64_t d = 0; d < D; ++d) {
+        int64_t dlo = 0, dhi = 0;
+        while (next_range(dlo, dhi)) {
+        for (int64_t d = dlo; d < dhi; ++d) {
             const double* row = W_dg + (size_t)d * (size_t)G;
             std::memcpy(buf.data(), row, (size_t)G * sizeof(double));
             const int64_t mid = G / 2;
@@ -4833,7 +5514,8 @@ ISOCLINE_API void row_medians_c(
             }
             out[d] = v;
         }
-    }
+        }
+    });
 }
 
 ISOCLINE_API double geff_gram_frob2_c(
@@ -4842,8 +5524,8 @@ ISOCLINE_API double geff_gram_frob2_c(
 ) {
     if (D <= 0 || Gv <= 0 || !E_unit) return 0.0;
     std::vector<double> row_acc((size_t)D, 0.0);
-    #pragma omp parallel for schedule(dynamic, 4)
-    for (int64_t i = 0; i < D; ++i) {
+    const int64_t ch = (D >= 64) ? 4 : 1;
+    iso_mt::parallel_for_dynamic(D, ch, [&](int64_t i) {
         const double* ei = E_unit + (size_t)i * (size_t)Gv;
         double diag = 0.0;
         for (int64_t g = 0; g < Gv; ++g) diag += ei[g] * ei[g];
@@ -4856,7 +5538,7 @@ ISOCLINE_API double geff_gram_frob2_c(
             s += 2.0 * dot * dot;
         }
         row_acc[i] = s;
-    }
+    });
     double total = 0.0;
     for (int64_t i = 0; i < D; ++i) total += row_acc[i];
     return total;
@@ -4872,8 +5554,11 @@ ISOCLINE_API void residual_u2_u4_c(
 ) {
     if (D <= 0 || G <= 0 || !Rv || !inv_sqrt_dp || !u2_out || !u4_out) return;
     const double inv_D = 1.0 / (double)D;
-    #pragma omp parallel for schedule(static)
-    for (int64_t g = 0; g < G; ++g) {
+    // Work per gene scales with D; cap active workers to ~512k elements/worker
+    // (>=4096 genes/worker floor) so short bandwidth-bound scans avoid barrier overhead.
+    const int64_t g_work_grain = std::max<int64_t>(4096, 524288 / D);
+    const int nw_cap = iso_mt::plan_workers(G, g_work_grain);
+    iso_mt::parallel_for_static(G, [&](int64_t g) {
         double s2 = 0.0, s4 = 0.0;
         if (!w_val) {
             for (int64_t d = 0; d < D; ++d) {
@@ -4899,7 +5584,7 @@ ISOCLINE_API void residual_u2_u4_c(
             u2_out[g] = s2 * inv_c;
             u4_out[g] = s4 * inv_c;
         }
-    }
+    }, 1024, nw_cap);
 }
 
 ISOCLINE_API void pairwise_shifts_star_c(
@@ -4923,8 +5608,7 @@ ISOCLINE_API void pairwise_shifts_star_c(
     std::vector<double> off_w_sum(off_a ? (size_t)G : 0, 0.0);
 
     // Compute gene sums once in parallel across G (zero (2*Da, G) allocation!)
-    #pragma omp parallel for schedule(static)
-    for (int64_t g = 0; g < G; ++g) {
+    iso_mt::parallel_for_static(G, [&](int64_t g) {
         double cs = 0.0, ps = 0.0, os = 0.0;
         for (int64_t d = 0; d < Da; ++d) {
             const size_t idx = (size_t)d * (size_t)G + (size_t)g;
@@ -4936,18 +5620,18 @@ ISOCLINE_API void pairwise_shifts_star_c(
         C_sum[g] = cs;
         phi_w_sum[g] = ps;
         if (off_a) off_w_sum[g] = os;
-    }
+    }, 64);
 
     const bool has_off = (off_a != nullptr);
-    #pragma omp parallel
-    {
+    iso_mt::parallel_region_dynamic(Da, 1, [&](int /*tid*/, int /*nt*/, auto&& next_range) {
         std::vector<double> lr_buf;
         lr_buf.reserve((size_t)G);
         PairGenePrecomp pg;
         pg.reserve((size_t)G);
 
-        #pragma omp for schedule(dynamic, 1)
-        for (int64_t d = 0; d < Da; ++d) {
+        int64_t dlo = 0, dhi = 0;
+        while (next_range(dlo, dhi)) {
+        for (int64_t d = dlo; d < dhi; ++d) {
             const double L1 = La[d];
             const double L2 = L_tot - L1;
             if (L1 <= 0.0 || L2 <= 0.0) {
@@ -5085,7 +5769,8 @@ ISOCLINE_API void pairwise_shifts_star_c(
             deltas_out[d] = s0.delta;
             curvs_out[d] = std::max(s0.curv, 0.0);
         }
-    }
+        }
+    });
 }
 
 ISOCLINE_API void joint_global_tile_prep_c(
@@ -5109,8 +5794,7 @@ ISOCLINE_API void joint_global_tile_prep_c(
     if (N_obs <= 0 || gc <= 0 || !k_obs || !ik_obs || !d_obs || !g_idx || !C_kdg || !Cs_out || !phis_out) return;
     const bool has_kap = (depth_ratio_kd != nullptr && kappa_kg != nullptr);
     const size_t DG = (size_t)D * (size_t)G;
-    #pragma omp parallel for schedule(static)
-    for (int64_t i = 0; i < N_obs; ++i) {
+    iso_mt::parallel_for_static(N_obs, [&](int64_t i) {
         const int64_t k = k_obs[i];
         const int64_t ik = ik_obs[i];
         const int64_t d = d_obs[i];
@@ -5140,7 +5824,7 @@ ISOCLINE_API void joint_global_tile_prep_c(
             co[j] = cv;
             if (oo) oo[j] = ov;
         }
-    }
+    }, 8);
 }
 
 ISOCLINE_API void joint_global_cr2_q1_c(
@@ -5170,8 +5854,7 @@ ISOCLINE_API void joint_global_cr2_q1_c(
     // Tile genes into contiguous cache-line blocks [g0, g1) so EVERY pass over i=0..N_obs-1 is sequential row-major!
     constexpr int64_t GB = 4;
     const int64_t n_blk_g = (gc + GB - 1) / GB;
-    #pragma omp parallel
-    {
+    iso_mt::parallel_region_static(n_blk_g, 4, [&](int /*tid*/, int /*nt*/, auto&& next_range) {
         std::vector<double> A_b((size_t)B_act * GB), inv_A_b((size_t)B_act * GB), bsum((size_t)B_act * GB);
         std::vector<double> Aj((size_t)N_obs * GB), u_res((size_t)N_obs * GB);
         std::vector<double> num_rc((size_t)B_cl * GB), den_rc((size_t)B_cl * GB);
@@ -5181,8 +5864,9 @@ ISOCLINE_API void joint_global_cr2_q1_c(
         std::vector<double> Xt_c((size_t)B_cl * (size_t)p_blk * GB);
         std::vector<double> fc_blk((size_t)p_blk * GB);
 
-        #pragma omp for schedule(static)
-        for (int64_t bg = 0; bg < n_blk_g; ++bg) {
+        int64_t bglo = 0, bghi = 0;
+        while (next_range(bglo, bghi)) {
+        for (int64_t bg = bglo; bg < bghi; ++bg) {
             const int64_t g0 = bg * GB;
             const int64_t w = std::min(GB, gc - g0);
             const size_t W = (size_t)w;
@@ -5373,7 +6057,8 @@ ISOCLINE_API void joint_global_cr2_q1_c(
                     : std::numeric_limits<double>::quiet_NaN();
             }
         }
-    }
+        }
+    });
 }
 
 ISOCLINE_API void project_weighted_residuals_c(
@@ -5387,12 +6072,12 @@ ISOCLINE_API void project_weighted_residuals_c(
     if (D <= 0 || G <= 0 || !res_dg || !W_dg || !R_out) return;
     constexpr int64_t GB = 32;
     const int64_t n_blk = (G + GB - 1) / GB;
-    #pragma omp parallel
-    {
+    iso_mt::parallel_region_static(n_blk, 4, [&](int /*tid*/, int /*nt*/, auto&& next_range) {
         std::vector<double> qt_y((size_t)std::max(p_q, (int64_t)1) * GB);
         std::vector<double> yw((size_t)D * GB);
-        #pragma omp for schedule(static)
-        for (int64_t bg = 0; bg < n_blk; ++bg) {
+        int64_t bglo = 0, bghi = 0;
+        while (next_range(bglo, bghi)) {
+        for (int64_t bg = bglo; bg < bghi; ++bg) {
             const int64_t g0 = bg * GB;
             const int64_t w = std::min(GB, G - g0);
             const size_t W = (size_t)w;
@@ -5432,7 +6117,8 @@ ISOCLINE_API void project_weighted_residuals_c(
                 for (int64_t j = 0; j < w; ++j) col_norms_out[g0 + j] = std::sqrt(cn[j]);
             }
         }
-    }
+        }
+    });
 }
 
 } // extern "C"

@@ -6,6 +6,7 @@ import hashlib
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import warnings
 import numpy as np
@@ -330,19 +331,24 @@ def _load_cpp_lib():
         cxx_dir = os.path.dirname(os.path.realpath(cxx))
         sib_lib = os.path.abspath(os.path.join(cxx_dir, "..", "lib"))
         rpath_flags = [f"-Wl,-rpath,{sib_lib}", f"-L{sib_lib}"] if os.path.isdir(sib_lib) else []
-        for omp_flags in (["-fopenmp"], []):
-            cmd = [cxx, "-O3", "-std=c++17", *omp_flags, "-shared", "-fPIC", cpp_path, "-o", tmp_so, *rpath_flags]
+        flag_candidates = (
+            [["-fno-math-errno", "-ffp-contract=off"], []]
+            if sys.platform == "darwin"
+            else [
+                ["-fopenmp", "-fno-math-errno", "-ffp-contract=off"],
+                ["-fopenmp"],
+                ["-pthread", "-fno-math-errno", "-ffp-contract=off"],
+                ["-pthread"],
+                [],
+            ]
+        )
+        for extra_flags in flag_candidates:
+            cmd = [cxx, "-O3", "-std=c++17", *extra_flags, "-shared", "-fPIC", cpp_path, "-o", tmp_so, *rpath_flags]
             try:
                 subprocess.run(cmd, check=True, capture_output=True)
                 os.replace(tmp_so, cand_so)
                 so_path = cand_so
                 compiled = True
-                if not omp_flags:
-                    warnings.warn(
-                        f"Compiled Isocline C++17 engine with {os.path.basename(cxx)} without OpenMP (single-threaded).",
-                        RuntimeWarning,
-                        stacklevel=3,
-                    )
                 break
             except Exception as exc:
                 last_err = exc

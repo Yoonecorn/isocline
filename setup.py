@@ -1,4 +1,4 @@
-"""Build script for Isocline's precompiled C++17+OpenMP native extension (with graceful pure-Python fallback)."""
+"""Build script for Isocline's precompiled C++17 native extension (OpenMP on Linux/Windows, built-in C++17 thread pool on macOS/non-OpenMP, graceful pure-Python fallback)."""
 from __future__ import annotations
 import os
 import sys
@@ -9,7 +9,7 @@ from setuptools.command.build_ext import build_ext
 
 
 class OptionalBuildExt(build_ext):
-    """Compile isocline._native with C++17 + optional OpenMP; allow pure-Python wheel only if ISOCLINE_PURE_PYTHON=1."""
+    """Compile isocline._native with C++17 (optional OpenMP on non-Darwin, built-in thread pool otherwise); allow pure-Python wheel only if ISOCLINE_PURE_PYTHON=1."""
 
     def _supports_flag(self, compiler, flag: str) -> bool:
         try:
@@ -48,6 +48,9 @@ class OptionalBuildExt(build_ext):
                 if sys.platform != "darwin" and self._supports_flag(self.compiler, "-fopenmp"):
                     args.append("-fopenmp")
                     links.append("-fopenmp")
+                elif sys.platform != "darwin" and self._supports_flag(self.compiler, "-pthread"):
+                    args.append("-pthread")
+                    links.append("-pthread")
                 ext.extra_compile_args = args
                 ext.extra_link_args = links
         super().build_extensions()
