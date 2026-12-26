@@ -423,6 +423,7 @@ def _donor_clustered_marg_se(
     n_cl: int,
     p_eff: int,
     has_block: bool = False,
+    backend: str = "auto",
 ) -> np.ndarray:
     """EB-moderated donor-clustered marginal SE across K cell states sharing the same donors/blocks."""
     v_ind = np.maximum(np.sum((wn ** 2) * (np.nan_to_num(sse_v, nan=0.0) ** 2), axis=0), 1e-30)
@@ -439,7 +440,7 @@ def _donor_clustered_marg_se(
         df_cl = float(max(min(n_info, n_cl) - max(p_eff, 1), 1))
     valid_r = np.isfinite(ratio) & (ratio > 0.0)
     if int(np.sum(valid_r)) >= 20:
-        eb_r = smyth_phipson_eb(ratio[valid_r], np.full(int(np.sum(valid_r)), df_cl, dtype=np.float64))
+        eb_r = smyth_phipson_eb(ratio[valid_r], np.full(int(np.sum(valid_r)), df_cl, dtype=np.float64), backend=backend)
         r_post = np.ones_like(v_ind)
         r_post[valid_r] = np.maximum(eb_r["s2_post"], 1.0)
     else:
@@ -875,7 +876,7 @@ def _run_state_geometry_de(
             df_cl_arr = np.full(G, max(df_cl_nom / (1.0 + 0.5 * max(k4_med, 0.0)), 0.5), dtype=np.float64)
             C_tot_g = np.sum(C_kdg[val_k], axis=(0, 1), dtype=np.float64)
             lm_g = np.log1p(C_tot_g / float(D_live_glob))
-            eb_cl = smyth_phipson_eb(s2_clus_raw, df_cl_arr, log_mean=lm_g, robust=True)
+            eb_cl = smyth_phipson_eb(s2_clus_raw, df_cl_arr, log_mean=lm_g, robust=True, backend=backend)
             s2_cl_post = np.maximum(eb_cl["s2_post"], 1.0)
             df_cl_tot = eb_cl["df_total"]
             v_gg_glob = np.sum(w_norm * np.sqrt(np.maximum(VGG_mat, 0.0)), axis=0) ** 2
@@ -896,7 +897,7 @@ def _run_state_geometry_de(
         p_disp_auto = np.full(G, np.nan, dtype=np.float64)
         q_disp_auto = np.full(G, np.nan, dtype=np.float64)
     else:
-        p_disp_auto, q_disp_auto = fit_companion_dispersion_test(st_all, valid_strata, X, X0.shape[1], tested_any, block_id=block_id, X_raw=X_raw, L_raw=L_raw)
+        p_disp_auto, q_disp_auto = fit_companion_dispersion_test(st_all, valid_strata, X, X0.shape[1], tested_any, block_id=block_id, X_raw=X_raw, L_raw=L_raw, backend=backend)
     marg_lfc_auto = lfc_out
     marg_se_auto = se_out
     marg_lfcs_auto = lfcs_out
@@ -913,10 +914,10 @@ def _run_state_geometry_de(
             has_m = w_den > 0.0
             wn = np.where(fin_sl & has_m[None, :], w_cell_k[:, None] / np.maximum(w_den[None, :], 1e-12), 0.0)
             marg_lfc_auto = np.where(has_m, np.sum(wn * np.nan_to_num(slfc_v, nan=0.0), axis=0), lfc_out)
-            marg_se_auto = _donor_clustered_marg_se(wn, sse_v, marginal, se_out, has_m, int(len(np.unique(block_id))) if block_id is not None else int(D), int(X.shape[1]), has_block=(block_id is not None))
+            marg_se_auto = _donor_clustered_marg_se(wn, sse_v, marginal, se_out, has_m, int(len(np.unique(block_id))) if block_id is not None else int(D), int(X.shape[1]), has_block=(block_id is not None), backend=backend)
             marg_df_auto = np.where(has_m, np.sum(wn * np.nan_to_num(sdf_v, nan=1.0), axis=0), np.full(G, 10.0))
             if compute_stratum_shrink or np.any(has_m):
-                sh_m, _, lf_m = asymmetric_ash_shrink(marg_lfc_auto, marg_se_auto, np.maximum(marg_df_auto, 0.5), symmetric=True)
+                sh_m, _, lf_m = asymmetric_ash_shrink(marg_lfc_auto, marg_se_auto, np.maximum(marg_df_auto, 0.5), symmetric=True, backend=backend)
                 marg_lfcs_auto = np.where(has_m, sh_m, lfcs_out)
                 marg_lfsr_auto = np.where(has_m, lf_m, lfsr_out)
     table = pd.DataFrame({
@@ -1822,7 +1823,7 @@ def _de_impl(
                 X, X0, X1, block_id=block_id, offset_dg=off_dg, weights_dg=wt_dg, kappa_dg=kap_dg_0,
                 lfc_threshold=float(lfc_threshold), run_shrink=True, warn_low_df=True, backend=b,
             )
-            p_disp_bnone, q_disp_bnone = fit_companion_dispersion_test(st, np.array([True]), X, X0.shape[1], res["tested"], block_id=block_id, X_raw=X_raw_d, L_raw=L_raw_d)
+            p_disp_bnone, q_disp_bnone = fit_companion_dispersion_test(st, np.array([True]), X, X0.shape[1], res["tested"], block_id=block_id, X_raw=X_raw_d, L_raw=L_raw_d, backend=backend)
         padj = _bh_tested_only(res["pval"], res["tested"])
         table = pd.DataFrame({
             "gene": gene_names,
@@ -2213,7 +2214,7 @@ def _de_impl(
                 u_vc_u = np.einsum("gri,grs,gsi->gi", U_pe, V_cl_b, U_pe)
                 s2_b = np.where(r_eff_pe > 0, np.sum(inv_ev_pe * u_vc_u, axis=1) / np.maximum(r_eff_pe.astype(np.float64), 1.0), np.nan)
                 df_b_vec = np.maximum(np.full(int(np.sum(ok_g)), df_base_sm, dtype=np.float64) * np.maximum(r_eff_pe.astype(np.float64), 1.0) / float(mb), 0.5)
-                eb_b = smyth_phipson_eb(s2_b, df_b_vec, robust=True)
+                eb_b = smyth_phipson_eb(s2_b, df_b_vec, robust=True, backend=backend)
                 s2_post_b = eb_b["s2_post"]
                 df_tot_b = eb_b["df_total"]
 
@@ -2276,7 +2277,7 @@ def _de_impl(
         p_disp_exp = np.full(G, np.nan, dtype=np.float64)
         q_disp_exp = np.full(G, np.nan, dtype=np.float64)
     else:
-        p_disp_exp, q_disp_exp = fit_companion_dispersion_test(st_all, valid_strata, X, X0.shape[1], tested_any, block_id=block_id, X_raw=X_raw_d, L_raw=L_raw_d)
+        p_disp_exp, q_disp_exp = fit_companion_dispersion_test(st_all, valid_strata, X, X0.shape[1], tested_any, block_id=block_id, X_raw=X_raw_d, L_raw=L_raw_d, backend=backend)
     # Exact cell-fraction-weighted marginal log2fc across identifiable strata when Kv >= 2 and q == 1
     # (matches bulk marginal fold-change on multi-state cohorts without changing any p-value or null!).
     marg_lfc = res_glob["log2fc"]
@@ -2295,9 +2296,9 @@ def _de_impl(
             has_m = w_den > 0.0
             wn = np.where(fin_sl & has_m[None, :], w_cell_k[:, None] / np.maximum(w_den[None, :], 1e-12), 0.0)
             marg_lfc = np.where(has_m, np.sum(wn * np.nan_to_num(slfc_v, nan=0.0), axis=0), res_glob["log2fc"])
-            marg_se = _donor_clustered_marg_se(wn, sse_v, marginal, res_glob["se"], has_m, int(len(np.unique(block_id))) if block_id is not None else int(D), int(X.shape[1]), has_block=(block_id is not None))
+            marg_se = _donor_clustered_marg_se(wn, sse_v, marginal, res_glob["se"], has_m, int(len(np.unique(block_id))) if block_id is not None else int(D), int(X.shape[1]), has_block=(block_id is not None), backend=backend)
             marg_df = np.where(has_m, np.sum(wn * np.nan_to_num(sdf_v, nan=1.0), axis=0), np.full(G, 10.0))
-            sh_m, _, lf_m = asymmetric_ash_shrink(marg_lfc, marg_se, np.maximum(marg_df, 0.5), symmetric=True)
+            sh_m, _, lf_m = asymmetric_ash_shrink(marg_lfc, marg_se, np.maximum(marg_df, 0.5), symmetric=True, backend=backend)
             marg_lfcs = np.where(has_m, sh_m, res_glob["log2fc_shrunk"])
             marg_lfsr = np.where(has_m, lf_m, res_glob["lfsr"])
     table = pd.DataFrame({

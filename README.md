@@ -12,6 +12,7 @@ Isocline models single-cell cohorts as donor-replicated expression fields over a
 
 ## Key Capabilities
 
+- **Multi-core C++/OpenMP in-memory engine (v0.11.0):** Accelerates empirical-Bayes moderation (`smyth_phipson_eb`, 5.2x–12.2x), Stage-B mode refinement and jackknife (5.9x–13.3x), kurtosis/effective-gene estimation (4.9x–6.2x), companion dispersion tests (2.3x–9.2x), and joint stratum CR2 inference (1.73x–2.23x) via 13 portable OpenMP C++ kernels, speeding up Kong IBD 1.51x (24.48 to 16.21 s), 200k x 20k x 40-donor `strata_key` 1.96x (17.15 to 8.74 s), 1.0M x 25k x 120-donor `auto` 1.27x (71.08 to 56.01 s), and 300k x 25k x 250-donor (`K=35`) 1.39x (292.25 to 210.28 s) with zero changed calls across all cohorts.
 - **Backed HDF5 streaming & lazy exact QDA tournaments (v0.10.0):** Streams backed gzip CSR and CSC `.h5ad` cohorts once through typed paged sparse row windows (`RowWindows`) with zero-copy empty-row views, 64-bit moment accumulators, and an exact branch-and-bound nearest-leaf QDA tournament, delivering 17.1x speedup and 6.7x lower peak RAM on 1.1M x 20k gzip CSR (746.2 to 43.6 s; 8,106 to 1,203 MiB) and 193.7x speedup on 50k x 10k gzip CSC (1,330.4 to 6.9 s) with 100% bit-exact output parity and zero in-memory RAM overhead.
 - **Exact multi-group reference-level invariance (v0.10.0):** Projects effective-donor support orthogonal to the nuisance subspace at the observation level with per-side block aggregation, eliminating reference-level drift in 3+ group contrasts (Pancreas 4-age auto 0.3044 to 0.0000; 3/4-group bulk 0.32 to 0.0000) while preserving full power on partially paired repeated-measures designs.
 - **Normalized, `log1p`, and binary `0/1` resilience:** Automatically recovers exact raw UMI counts from library-normalized (`normalize_total`) and `log1p`-transformed matrices across in-memory and `backed="r"` files (0 false calls on 5x depth shifts), and models strictly binary `0/1` data via pooled monotone isotonic exposures (73.2x fewer depth false calls and +4.3 pp higher recall).
@@ -53,41 +54,46 @@ Pass `strata_key="cell_type"` for pre-annotated cell types, or `block="patient_i
 
 ---
 
-## Benchmark Summary (v0.9.1 vs v0.10.0)
+## Benchmark Summary (v0.10.0 vs v0.11.0)
 
-Isocline v0.10.0 adds backed HDF5 sparse row-window streaming (`RowWindows`), a lazy exact branch-and-bound QDA tournament (`K >= 3`, bounded 256 MiB scratch), 3-pass bucketed radix sorting, unique-df lookup deduplication in empirical-Bayes moderation, and observation-level reference-level-invariant effective-donor support (`s_arm_inv`). Every row below was measured side-by-side in fresh isolated OS subprocesses inside the same container against live v0.9.1 on identical inputs.
+Isocline v0.11.0 ports empirical-Bayes moderation (`smyth_phipson_eb`), Stage-B mode refinement and jackknife, residual kurtosis and effective gene count (`signal_free_kurtosis_and_geff`), adaptive shrinkage SQUAREM, zero-copy `Da > 32` star gauge sums, and row-major joint stratum CR2 inference to 13 portable OpenMP C++ kernels, and synchronizes direct HDF5 chunk reads under `h5py._objects.phil`. Every row below was measured side-by-side in fresh isolated OS subprocesses on identical 16-vCPU hosts against live v0.10.0 (`n = 3` to `5` alternating runs for in-memory timing and `VmHWM` peak RSS; `n = 1` paired runs for the four backed HDF5 streaming rows, `n = 2` on 350k).
 
-### v0.10.0 Backed Streaming, In-Memory Systems & Multi-Group Invariance (Same-Container v0.9.1 vs v0.10.0)
+### v0.11.0 In-Memory Multi-Core Acceleration, Backed Streaming & Parity (Same-Host v0.10.0 vs v0.11.0)
 
-| Benchmark | v0.9.1 | v0.10.0 |
+| Benchmark | v0.10.0 | v0.11.0 |
 |---|---:|---:|
-| Backed gzip CSR 1.1M x 20k clean wall (s) | 746.15 | 43.62 |
-| Backed gzip CSR 1.1M x 20k clean peak RSS (MiB) | 8106.3 | 1202.6 |
-| Backed gzip CSR 350k x 16k wall (s) | 204.15 | 16.95 |
-| Backed gzip CSR 350k x 16k peak RSS (MiB) | 2937.8 | 974.9 |
-| Backed gzip CSC 50k x 10k wall (s) | 1330.44 | 6.87 |
-| Backed gzip CSC 50k x 10k peak RSS (MiB) | 1262.8 | 554.0 |
-| Backed gzip CSR 100k x 10k (1 empty row, max 500) wall (s) | 13.58 | 6.28 |
-| Backed gzip CSR 100k x 10k (1 empty row, max 500) peak RSS (MiB) | 1532.6 | 840.2 |
-| In-memory CSR 45k x 20k (8 states) wall (s) | 13.33 | 12.78 |
-| In-memory CSR 45k x 20k (8 states) peak RSS (MiB) | 759.6 | 752.2 |
-| Kong IBD auto wall (s) | 38.26 | 37.46 |
-| Kong IBD auto peak RSS (MiB) | 1897.9 | 1880.3 |
-| Airway paired bulk (`block=cell`) wall (s) | 9.41 | 9.10 |
-| Pancreas 4-age reference-level max dpval (`auto`) | 0.304404 | 0.000000 |
-| Pancreas 4-age reference-level max dpval (`strata_key`) | 0.954646 | 0.000612 |
+| In-memory CSR 200k x 20k x 40d (`strata_key`, K=10) wall (s) | 17.15 | 8.74 |
+| In-memory CSR 200k x 20k x 40d (`auto`, K=10) wall (s) | 19.39 | 11.61 |
+| In-memory CSR 1.0M x 25k x 120d (`auto`, K=14) wall (s) | 71.08 | 56.01 |
+| In-memory CSR 1.0M x 25k x 120d (`auto`, K=14) peak RSS (MiB) | 6878.8 | 6866.0 |
+| In-memory CSR 300k x 25k x 250d (`strata_key`, K=35) wall (s) | 292.25 | 210.28 |
+| In-memory CSR 300k x 25k x 250d (`auto`, K=35) wall (s) | 273.25 | 204.45 |
+| Kong IBD auto wall (s) | 24.48 | 16.21 |
+| In-memory CSR 45k x 20k (8 states) wall (s) | 16.99 | 14.07 |
+| Airway paired bulk (`block=cell`) wall (s) | 5.91 | 5.67 |
+| Airway paired bulk (`block=cell`) peak RSS (MiB) | 299.2 | 289.5 |
+| Backed gzip CSR 1.1M x 20k clean wall (s) | 31.37 | 30.11 |
+| Backed gzip CSR 350k x 16k wall (s) | 19.11 | 17.54 |
+| Backed gzip CSC 50k x 10k wall (s) | 6.29 | 5.54 |
+| Backed gzip CSR 100k x 10k (1 empty row, max 500) wall (s) | 8.24 | 7.02 |
 | Kong IBD AUCC@500 vs edgeR-QLF pseudobulk | 0.2393 | 0.2393 |
 | Multi-donor 5-cohort mean AUCC@500 vs edgeR-QLF | 0.4534 | 0.4534 |
 | Airway paired bulk (`block=cell` / `~ cell + dex`) discoveries | 3210 / 3319 | 3210 / 3319 |
 | Squair-5 AUCC@500 (Spearman) | 0.2651 (0.4918) | 0.2651 (0.4918) |
 | Schurch 12v12 TPR at 5% FDR (FDP) | 0.7301 (0.0188) | 0.7301 (0.0188) |
 | Muscat raw TPR at 5% FDR (FDP 0.0000) | 0.6167 | 0.6167 |
-| Kong missing-stromal 5x 20-seed null (mean / worst FP) | 14.40 / 176 | 14.40 / 176 |
+| Pancreas 4-age reference-level max dpval (`auto`) | 0.000000 | 0.000000 |
+| Pancreas 4-age reference-level max dpval (`strata_key`) | 0.000483 | 0.000446 |
+| Kong missing-stromal 5x 20-seed null (mean / worst FP) | 43.20 / 576 | 43.20 / 576 |
 | Pancreas 28 2v6 null (mean / worst FP) | 2.71 / 39 | 2.71 / 39 |
 | Pancreas 4v4 12-split blocked null (mean / worst / lfsr FP) | 13.50 / 22 / 0 | 13.50 / 22 / 0 |
 | Unseen 21 Pancreas 2v6 blocked null (median / worst / lfsr FP) | 0.0 / 37 / 0 | 0.0 / 37 / 0 |
 
-On 1.1M x 20k backed gzip CSR with an empty cell and a housekeeping count of 500, v0.10.0 completes in 48.35 s at 1,343.6 MiB peak RSS (`K=4`, 21 calls), confirming zero fallback to full-matrix materialization. All 17/17 table and per-stratum output digests match v0.9.1 bit-for-bit across every backed and in-memory streaming benchmark.
+Across all 11 tested real scRNA and bulk cohorts and all 5 null classes, v0.11.0 is numerically equivalent with 0 changed calls (within `1.71e-10` on Kang `strata_key` + `block` and within `3.48e-4` on ill-conditioned Pancreas 4-age `strata_key`, where reference-level drift improved from 0.000483 to 0.000446) and leaves all 11 open empirical constants unchanged (8/17 bit-exact output digests on 1.1M backed CSR). On 1.1M x 20k backed gzip CSR with an empty cell and a housekeeping count of 500, v0.11.0 completes in 54.80 s at 1,003.7 MiB peak RSS (`K=4`, 21 calls).
+
+### Prior Release Summary (v0.9.1 vs v0.10.0)
+
+Isocline v0.10.0 added backed HDF5 sparse row-window streaming (`RowWindows`), a lazy exact branch-and-bound QDA tournament (`K >= 3`, bounded 256 MiB scratch), 3-pass bucketed radix sorting, unique-df lookup deduplication, and observation-level reference-level-invariant `s_arm_inv` (delivering 17.1x speedup and 6.7x lower peak RAM on 1.1M x 20k backed gzip CSR and 193.7x speedup on 50k x 10k backed gzip CSC with 100% bit-exact parity).
 
 ### Prior Release Summary (v0.9.0 vs v0.9.1)
 

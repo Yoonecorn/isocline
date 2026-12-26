@@ -242,6 +242,7 @@ def _configure_c_abi(lib):
         lib.umi_rows_c.restype = None
     if hasattr(lib, 'iso_window_project'):
         i64 = ctypes.c_int64
+        i32 = ctypes.c_int32
         c_u32p = ctypes.POINTER(ctypes.c_uint32)
         c_buf = ctypes.POINTER(ctypes.c_char)
         page = ctypes.POINTER(_RowPage)
@@ -256,6 +257,18 @@ def _configure_c_abi(lib):
             ('iso_level_contraction', [i64, i64, page, c_i32p, c_dp, c_dp]),
             ('iso_leaf_signal', [i64] * 5 + [page, c_i64p, c_i64p, c_dp, c_dp]),
             ('iso_line_gram', [i64] * 5 + [page, c_i64p] + [c_dp] * 4),
+            ('smyth_eb_f_med_c', [i64, c_dp, ctypes.c_double, i32, c_dp, c_dp]),
+            ('smyth_eb_f_logsf_c', [i64, c_dp, c_dp, ctypes.c_double, c_dp]),
+            ('smyth_eb_robust_bisect_c', [i64, c_dp, c_dp, c_dp, ctypes.c_double, c_dp]),
+            ('f_sf_vec_c', [i64, c_dp, ctypes.c_double, c_dp, c_dp]),
+            ('sym_cmr_em_c', [i64, c_dp, c_dp, c_dp, ctypes.c_double, ctypes.c_double, i32, c_dp, c_dp, c_dp, c_dp, c_dp]),
+            ('ash_squarem_c', [i64, i64, c_dp, i32, c_dp]),
+            ('row_medians_c', [i64, i64, c_dp, c_dp]),
+            ('residual_u2_u4_c', [i64, i64, c_dp, c_dp, c_u8p, c_dp, c_dp]),
+            ('pairwise_shifts_star_c', [i64, i64, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp]),
+            ('joint_global_tile_prep_c', [i64, i64, i64, i64, c_i64p, c_i64p, c_i64p, c_i64p, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp]),
+            ('joint_global_cr2_q1_c', [i64, i64, i64, i64, i64, i64, i64, i64, c_i32p, c_i64p, c_i64p, c_dp, c_i64p, c_i64p, c_i64p, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp]),
+            ('project_weighted_residuals_c', [i64, i64, i64, c_dp, c_dp, c_dp, c_dp, c_dp]),
         ):
             fn = getattr(lib, name)
             fn.argtypes = args
@@ -265,6 +278,8 @@ def _configure_c_abi(lib):
             c_i32p, c_i32p, c_dp, c_i8p, c_i64p,
         ]
         lib.isocline_stars.restype = i64
+        lib.geff_gram_frob2_c.argtypes = [i64, i64, c_dp]
+        lib.geff_gram_frob2_c.restype = ctypes.c_double
     return lib
 
 
@@ -1824,3 +1839,248 @@ def _pql_tiles(starts, solve, *, parallel, tile_bytes: int = 0):
         lib.expected_deviance_moments_serial_c(0, 0, None, None, None, None, None)
         with ThreadPoolExecutor(max_workers=workers, initializer=init) as executor:
             list(executor.map(solve, starts))
+
+
+def _c_f64_ptr(a: np.ndarray):
+    return a.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
+
+
+def smyth_eb_f_med(df_u: np.ndarray, d0_global: float | None = None, backend: str = "auto"):
+    """Exact OpenMP C++ chi2.ppf(0.5, df) and optional f.ppf(0.5, df, d0_global)."""
+    lib = _load_cpp_lib() if resolve_backend(backend) == "cpp" else None
+    if lib is None:
+        return None
+    df_c = np.ascontiguousarray(df_u, dtype=np.float64)
+    n_u = len(df_c)
+    c2_out = np.empty(n_u, dtype=np.float64)
+    do_f = 1 if d0_global is not None else 0
+    f_out = np.empty(n_u, dtype=np.float64) if do_f else None
+    lib.smyth_eb_f_med_c(
+        n_u, _c_f64_ptr(df_c), float(d0_global or 1.0), do_f,
+        _c_f64_ptr(c2_out), _c_f64_ptr(f_out) if do_f else None,
+    )
+    return c2_out, f_out
+
+
+def smyth_eb_f_logsf(fr_v: np.ndarray, df_v: np.ndarray, d0_global: float, backend: str = "auto"):
+    lib = _load_cpp_lib() if resolve_backend(backend) == "cpp" else None
+    if lib is None:
+        return None
+    fr_c = np.ascontiguousarray(fr_v, dtype=np.float64)
+    df_c = np.ascontiguousarray(df_v, dtype=np.float64)
+    out = np.empty(len(fr_c), dtype=np.float64)
+    lib.smyth_eb_f_logsf_c(len(fr_c), _c_f64_ptr(fr_c), _c_f64_ptr(df_c), float(d0_global), _c_f64_ptr(out))
+    return out
+
+
+def smyth_eb_robust_bisect(fr_o: np.ndarray, df_o: np.ndarray, lpe_o: np.ndarray, d0_global: float, backend: str = "auto"):
+    lib = _load_cpp_lib() if resolve_backend(backend) == "cpp" else None
+    if lib is None:
+        return None
+    fr_c = np.ascontiguousarray(fr_o, dtype=np.float64)
+    df_c = np.ascontiguousarray(df_o, dtype=np.float64)
+    lp_c = np.ascontiguousarray(lpe_o, dtype=np.float64)
+    out = np.empty(len(fr_c), dtype=np.float64)
+    lib.smyth_eb_robust_bisect_c(len(fr_c), _c_f64_ptr(fr_c), _c_f64_ptr(df_c), _c_f64_ptr(lp_c), float(d0_global), _c_f64_ptr(out))
+    return out
+
+
+def f_sf_vec(F_stat: np.ndarray, q_df1: float, df2: np.ndarray, backend: str = "auto"):
+    lib = _load_cpp_lib() if resolve_backend(backend) == "cpp" else None
+    if lib is None:
+        return None
+    f_c = np.ascontiguousarray(F_stat, dtype=np.float64)
+    d_c = np.ascontiguousarray(df2, dtype=np.float64)
+    out = np.empty(len(f_c), dtype=np.float64)
+    lib.f_sf_vec_c(len(f_c), _c_f64_ptr(f_c), float(q_df1), _c_f64_ptr(d_c), _c_f64_ptr(out))
+    return out
+
+
+def sym_cmr_em(bv: np.ndarray, sv: np.ndarray, wv: np.ndarray, w_sum: float, delta_init: float, n_iter: int = 80, backend: str = "auto"):
+    lib = _load_cpp_lib() if resolve_backend(backend) == "cpp" else None
+    if lib is None:
+        return None
+    bc = np.ascontiguousarray(bv, dtype=np.float64)
+    sc = np.ascontiguousarray(sv, dtype=np.float64)
+    wc = np.ascontiguousarray(wv, dtype=np.float64)
+    wg = np.empty(len(bc), dtype=np.float64)
+    d_o = np.empty(1, dtype=np.float64)
+    c_o = np.empty(1, dtype=np.float64)
+    p_o = np.empty(1, dtype=np.float64)
+    l_o = np.empty(1, dtype=np.float64)
+    lib.sym_cmr_em_c(
+        len(bc), _c_f64_ptr(bc), _c_f64_ptr(sc), _c_f64_ptr(wc),
+        float(w_sum), float(delta_init), int(n_iter),
+        _c_f64_ptr(d_o), _c_f64_ptr(c_o), _c_f64_ptr(wg), _c_f64_ptr(p_o), _c_f64_ptr(l_o),
+    )
+    return float(d_o[0]), float(c_o[0]), wg, float(p_o[0]), float(l_o[0])
+
+
+def ash_squarem(L_mat: np.ndarray, max_iter: int = 120, backend: str = "auto"):
+    lib = _load_cpp_lib() if resolve_backend(backend) == "cpp" else None
+    if lib is None:
+        return None
+    Lc = np.ascontiguousarray(L_mat, dtype=np.float64)
+    n_v, M_col = Lc.shape
+    pi_out = np.empty(M_col, dtype=np.float64)
+    lib.ash_squarem_c(n_v, M_col, _c_f64_ptr(Lc), int(max_iter), _c_f64_ptr(pi_out))
+    return pi_out
+
+
+def row_medians(W_dg: np.ndarray, backend: str = "auto"):
+    lib = _load_cpp_lib() if resolve_backend(backend) == "cpp" else None
+    if lib is None:
+        return None
+    Wc = np.ascontiguousarray(W_dg, dtype=np.float64)
+    out = np.empty(Wc.shape[0], dtype=np.float64)
+    lib.row_medians_c(Wc.shape[0], Wc.shape[1], _c_f64_ptr(Wc), _c_f64_ptr(out))
+    return out
+
+
+def geff_gram_frob2(E_unit: np.ndarray, backend: str = "auto"):
+    lib = _load_cpp_lib() if resolve_backend(backend) == "cpp" else None
+    if lib is None:
+        return None
+    Ec = np.ascontiguousarray(E_unit, dtype=np.float64)
+    return float(lib.geff_gram_frob2_c(Ec.shape[0], Ec.shape[1], _c_f64_ptr(Ec)))
+
+
+def residual_u2_u4(Rv: np.ndarray, inv_sqrt_dp: np.ndarray, w_val: np.ndarray | None = None, backend: str = "auto"):
+    lib = _load_cpp_lib() if resolve_backend(backend) == "cpp" else None
+    if lib is None:
+        return None
+    Rc = np.ascontiguousarray(Rv, dtype=np.float64)
+    ic = np.ascontiguousarray(inv_sqrt_dp, dtype=np.float64)
+    wc = np.ascontiguousarray(w_val, dtype=np.uint8) if w_val is not None else None
+    u2 = np.empty(Rc.shape[1], dtype=np.float64)
+    u4 = np.empty(Rc.shape[1], dtype=np.float64)
+    lib.residual_u2_u4_c(
+        Rc.shape[0], Rc.shape[1], _c_f64_ptr(Rc), _c_f64_ptr(ic),
+        wc.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)) if wc is not None else None,
+        _c_f64_ptr(u2), _c_f64_ptr(u4),
+    )
+    return u2, u4
+
+
+def pairwise_shifts_star(C_a, La, ka, phi_a, off_a=None, backend: str = "auto"):
+    lib = _load_cpp_lib() if resolve_backend(backend) == "cpp" else None
+    if lib is None:
+        return None
+    Cc = np.ascontiguousarray(C_a, dtype=np.float64)
+    Lc = np.ascontiguousarray(La, dtype=np.float64)
+    kc = np.ascontiguousarray(ka, dtype=np.float64)
+    pc = np.ascontiguousarray(phi_a, dtype=np.float64)
+    oc = np.ascontiguousarray(off_a, dtype=np.float64) if off_a is not None else None
+    Da, G = Cc.shape
+    deltas = np.empty(Da, dtype=np.float64)
+    curvs = np.empty(Da, dtype=np.float64)
+    lib.pairwise_shifts_star_c(
+        Da, G, _c_f64_ptr(Cc), _c_f64_ptr(Lc), _c_f64_ptr(kc), _c_f64_ptr(pc),
+        _c_f64_ptr(oc) if oc is not None else None,
+        _c_f64_ptr(deltas), _c_f64_ptr(curvs),
+    )
+    return deltas, curvs
+
+
+def joint_global_tile_prep(k_obs, ik_obs, d_obs, g_idx, C_kdg, tau2_k, rho_kd, psi_kg, offset_dg, offset_kdg, depth_ratio_kd, kappa_kg, backend: str = "auto"):
+    lib = _load_cpp_lib() if resolve_backend(backend) == "cpp" else None
+    if lib is None:
+        return None
+    kc = np.ascontiguousarray(k_obs, dtype=np.int64)
+    ikc = np.ascontiguousarray(ik_obs, dtype=np.int64)
+    dc = np.ascontiguousarray(d_obs, dtype=np.int64)
+    gc_idx = np.ascontiguousarray(g_idx, dtype=np.int64)
+    Cc = np.ascontiguousarray(C_kdg, dtype=np.float64)
+    tc = np.ascontiguousarray(tau2_k, dtype=np.float64)
+    rc = np.ascontiguousarray(rho_kd, dtype=np.float64)
+    pc = np.ascontiguousarray(psi_kg, dtype=np.float64)
+    od = np.ascontiguousarray(offset_dg, dtype=np.float64) if offset_dg is not None else None
+    ok = np.ascontiguousarray(offset_kdg, dtype=np.float64) if offset_kdg is not None else None
+    dr = np.ascontiguousarray(depth_ratio_kd, dtype=np.float64) if depth_ratio_kd is not None else None
+    kp = np.ascontiguousarray(kappa_kg, dtype=np.float64) if kappa_kg is not None else None
+    N_obs, gc_n = len(kc), len(gc_idx)
+    _, D, G = Cc.shape
+    Cs = np.empty((N_obs, gc_n), dtype=np.float64)
+    phis = np.empty((N_obs, gc_n), dtype=np.float64)
+    need_off = (od is not None) or (ok is not None) or (dr is not None and kp is not None)
+    offs = np.empty((N_obs, gc_n), dtype=np.float64) if need_off else None
+    lib.joint_global_tile_prep_c(
+        N_obs, gc_n, D, G,
+        kc.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+        ikc.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+        dc.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+        gc_idx.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+        _c_f64_ptr(Cc), _c_f64_ptr(tc), _c_f64_ptr(rc), _c_f64_ptr(pc),
+        _c_f64_ptr(od) if od is not None else None,
+        _c_f64_ptr(ok) if ok is not None else None,
+        _c_f64_ptr(dr) if dr is not None else None,
+        _c_f64_ptr(kp) if kp is not None else None,
+        _c_f64_ptr(Cs), _c_f64_ptr(phis),
+        _c_f64_ptr(offs) if offs is not None else None,
+    )
+    return Cs, phis, offs
+
+
+def joint_global_cr2_q1(
+    B_act, B_cl, Kv, r0_blk, blk_obs, cl_obs, ik_obs, B_str_cnt, inv_cb, cb_cl, cb_blk,
+    X_blk_full, Cs, mu_c, w_c, h_c, dev_c, ed, Finv, v_donor_s, backend: str = "auto",
+):
+    lib = _load_cpp_lib() if resolve_backend(backend) == "cpp" else None
+    if lib is None:
+        return None
+    N_obs, gc = Cs.shape
+    p_blk = X_blk_full.shape[1]
+    n_cb = len(cb_cl)
+    b_o = np.ascontiguousarray(blk_obs, dtype=np.int32)
+    c_o = np.ascontiguousarray(cl_obs, dtype=np.int64)
+    ik_o = np.ascontiguousarray(ik_obs, dtype=np.int64)
+    bs_c = np.ascontiguousarray(B_str_cnt, dtype=np.float64)
+    icb = np.ascontiguousarray(inv_cb, dtype=np.int64)
+    ccl = np.ascontiguousarray(cb_cl, dtype=np.int64)
+    cbl = np.ascontiguousarray(cb_blk, dtype=np.int64)
+    Xb = np.ascontiguousarray(X_blk_full, dtype=np.float64)
+    Cc = np.ascontiguousarray(Cs, dtype=np.float64)
+    mc_ = np.ascontiguousarray(mu_c, dtype=np.float64)
+    wc = np.ascontiguousarray(w_c, dtype=np.float64)
+    hc = np.ascontiguousarray(h_c, dtype=np.float64)
+    dc = np.ascontiguousarray(dev_c, dtype=np.float64)
+    edc = np.ascontiguousarray(ed, dtype=np.float64)
+    Fc = np.ascontiguousarray(Finv, dtype=np.float64)
+    vd = np.ascontiguousarray(v_donor_s, dtype=np.float64)
+    r_cl = np.empty((B_cl, gc), dtype=np.float64)
+    s2_cl = np.empty(gc, dtype=np.float64)
+    v_cl_c = np.empty((B_cl, gc), dtype=np.float64)
+    v_g = np.empty(gc, dtype=np.float64)
+    lib.joint_global_cr2_q1_c(
+        N_obs, gc, B_act, B_cl, n_cb, p_blk, r0_blk, Kv,
+        b_o.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+        c_o.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+        ik_o.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+        _c_f64_ptr(bs_c),
+        icb.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+        ccl.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+        cbl.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+        _c_f64_ptr(Xb), _c_f64_ptr(Cc), _c_f64_ptr(mc_), _c_f64_ptr(wc),
+        _c_f64_ptr(hc), _c_f64_ptr(dc), _c_f64_ptr(edc), _c_f64_ptr(Fc), _c_f64_ptr(vd),
+        _c_f64_ptr(r_cl), _c_f64_ptr(s2_cl), _c_f64_ptr(v_cl_c), _c_f64_ptr(v_g),
+    )
+    return r_cl, s2_cl, v_cl_c, v_g
+
+
+def project_weighted_residuals(res_dg: np.ndarray, W_dg: np.ndarray, Q_w: np.ndarray, want_norms: bool = True, backend: str = "auto"):
+    lib = _load_cpp_lib() if resolve_backend(backend) == "cpp" else None
+    if lib is None:
+        return None
+    rc = np.ascontiguousarray(res_dg, dtype=np.float64)
+    wc = np.ascontiguousarray(W_dg, dtype=np.float64)
+    qc = np.ascontiguousarray(Q_w, dtype=np.float64)
+    D, G = rc.shape
+    p_q = qc.shape[1] if qc.ndim == 2 else 0
+    R_out = np.empty((D, G), dtype=np.float64)
+    cn = np.empty(G, dtype=np.float64) if want_norms else None
+    lib.project_weighted_residuals_c(
+        D, G, p_q, _c_f64_ptr(rc), _c_f64_ptr(wc),
+        _c_f64_ptr(qc) if p_q > 0 else None,
+        _c_f64_ptr(R_out), _c_f64_ptr(cn) if want_norms else None,
+    )
+    return (R_out, cn) if want_norms else R_out

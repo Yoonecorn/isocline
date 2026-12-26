@@ -66,7 +66,12 @@ class _Inflate:
         )
 
     def plan(self, pool, start, stop):
+        import contextlib
         import zlib
+        try:
+            from h5py._objects import phil
+        except Exception:
+            phil = contextlib.nullcontext()
 
         out = np.empty(stop - start, dtype=self.a.dtype)
         pending = []
@@ -77,7 +82,9 @@ class _Inflate:
                 pending.append((i, self.saved))
                 continue
             try:
-                mask, raw = self.a.id.read_direct_chunk((i,))
+                # h5py 3.13 does not acquire its library lock in read_direct_chunk.
+                with phil:
+                    mask, raw = self.a.id.read_direct_chunk((i,))
             except (RuntimeError, OSError):
                 # Unallocated HDF5 chunk: read fill-value payload cleanly via h5py.
                 hi_c = min(i + self.chunk, n_total)

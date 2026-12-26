@@ -2,6 +2,16 @@
 
 All notable changes to Isocline (`isocline`).
 
+## [0.11.0] - 2026-12-26
+
+### Added
+- **Multi-core C++/OpenMP in-memory acceleration engine (`_core_cpp.cpp`, `_backends.py`, `math_core.py`):** Added 13 portable OpenMP 2.0-compatible C++ kernels covering empirical-Bayes moderation (`smyth_phipson_eb`, `5.2x–12.2x` faster), Stage-B mode refinement and jackknife (`5.9x–13.3x` faster), residual kurtosis and effective gene count (`signal_free_kurtosis_and_geff`, `4.9x–6.2x` faster), companion dispersion testing (`2.3x–9.2x` faster), zero-copy `Da > 32` star gauge sums (`pairwise_shifts_star_c`), and hoisted row-major joint stratum CR2 inference (`1.73x–2.23x` faster), delivering `1.27x–1.96x` end-to-end in-memory speedups with numerical equivalence and `0` changed calls across all 11 tested real scRNA and bulk cohorts (`<= 1.71e-10` on Kang `strata_key` + `block`, `<= 3.48e-4` on ill-conditioned Pancreas 4-age `strata_key` where ref-level drift improved `0.000483 -> 0.000446`, `8/17` bit-exact digests on 1.1M backed CSR), while strictly honoring `backend="numpy"` across every helper.
+- **Regression coverage (`tests/test_isocline.py`, `tests/test_compressed_ownership.py`):** Added `test_v0110_openmp_kernels_parity_and_multigroup`, `test_hdf5_owns_each_direct_read`, `test_v0110_backend_numpy_never_calls_new_cpp_kernels`, and `test_v0110_f_sf_and_logsf_positive_infinity` (`320/320` passing on Python 3.12 and Python 3.10, `0` Clang `-Wall -Wextra` warnings, `0` ASan/UBSan errors, strict MSVC OpenMP 2.0).
+
+### Fixed
+- **HDF5 library lock around direct chunk reads (`_windows.py`):** Acquires `h5py._objects.phil` (with `contextlib.nullcontext()` fallback) around `read_direct_chunk` in `_Inflate.plan`, preventing unsynchronized concurrent HDF5 library access under `h5py` 3.13 with zero runtime overhead.
+- **Positive-infinity F tail handling (`_core_cpp.cpp`):** Returns `0.0` from `f_sf_vec_c` and `-inf` from `iso_f_logsf_scalar` when `F = +inf` with positive finite degrees of freedom, matching SciPy.
+
 ## [0.10.0] - 2026-12-25
 
 ### Added
@@ -11,8 +21,8 @@ All notable changes to Isocline (`isocline`).
 - **Behavioral regression suite:** Added 10 new behavioral regression tests across `tests/test_isocline.py`, `tests/test_windows.py`, and `tests/test_hollow.py` (`316/316` passing on Python 3.12 and Python 3.10, ASan/UBSan, GCC `-O3 -march=native` FMA, and Clang `-Wall -Wextra`).
 
 ### Fixed
-- **Reference-level-invariant effective-donor support (`s_arm_inv`):** Projects the contrast orthogonal to the nuisance subspace at the observation level and aggregates positive/negative leverage sides per block on `block=` random-intercept designs, eliminating 3+ group reference-level drift (`Pancreas` 4-age `auto` `0.3044 -> 0.0000`; `strata_key` `0.9546 -> 0.000612`, where the residual `0.0006` is confined to a single non-converged gene in the joint global fit; 3/4-group bulk `0.32 -> 0.0000`) while preserving full power on partially paired repeated-measures designs.
-- **Cross-platform determinism & Windows accumulation safety:** Added `-ffp-contract=off` (`/fp:precise` on MSVC) to prevent FMA contraction drift on `-march=native` and ARM64 hosts, and enforced `dtype=np.float64` on `C.sum()` reductions to prevent `uint32` wraparound under Windows NumPy 1.x.
+- **Reference-level-invariant effective-donor support (`s_arm_inv`):** Projects the contrast orthogonal to the nuisance subspace at the observation level and aggregates positive/negative leverage sides per block on `block=` random-intercept designs, eliminating 3+ group reference-level drift (`Pancreas` 4-age `auto` `0.3044 -> 0.0000`; `strata_key` `0.9546 -> 0.000612`, aligning discovery counts across all four reference levels from `8, 13, 21, 21` to `8`, with the residual `0.0006` confined to a single non-converged gene in the joint global fit; 3/4-group bulk `0.32 -> 0.0000`) while preserving full power on partially paired repeated-measures designs.
+- **Cross-platform determinism & Windows accumulation safety:** Added `-ffp-contract=off` (`/fp:precise` on MSVC) to prevent FMA contraction drift on `-march=native` and ARM64 hosts, and enforced `dtype=np.float64` on `C.sum()` reductions (a pre-release development fix on Windows NumPy 1.x that never affected any released version).
 
 ## [0.9.1] - 2026-12-25
 

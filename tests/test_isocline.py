@@ -6435,3 +6435,140 @@ def test_v0100_orthonormalize_design_qr_sign_invariance():
     assert float(np.max(np.abs((Q.T @ Q) / X.shape[0] - np.eye(Q.shape[1])))) < 1e-12
     assert float(np.max(np.abs(Q @ R - X))) < 1e-12
     assert np.all(np.diag(R)[X0.shape[1]:] >= 0.0)
+
+
+def test_v0110_megascale_cpp_kernels_exact_numpy_scipy_parity():
+    """Every v0.11.0 OpenMP C++ acceleration kernel must match pure NumPy/SciPy reference to <= 1e-9."""
+    from scipy import stats as sp_stats
+    import isocline._backends as bk
+    import isocline.math_core as mc
+
+    rng = np.random.default_rng(20261226)
+    df_u = np.concatenate([np.array([0.5, 1.0, 2.3, 12.0, 120.0, 4000.0]), rng.uniform(0.8, 300.0, 200)])
+    d0_g = 7.35
+    c2_c, fm_c = bk.smyth_eb_f_med(df_u, d0_g, backend="cpp")
+    np.testing.assert_allclose(c2_c, sp_stats.chi2.ppf(0.5, df_u), rtol=1e-10, atol=1e-12)
+    np.testing.assert_allclose(fm_c, sp_stats.f.ppf(0.5, df_u, d0_g), rtol=1e-10, atol=1e-12)
+    fr_v = np.exp(rng.normal(0.5, 1.5, 500))
+    df_v = rng.uniform(1.0, 200.0, 500)
+    lp_c = bk.smyth_eb_f_logsf(fr_v, df_v, d0_g, backend="cpp")
+    lp_ref = sp_stats.f.logsf(fr_v, df_v, d0_g)
+    ok_lp = np.isfinite(lp_ref) & (lp_ref > -500)
+    np.testing.assert_allclose(lp_c[ok_lp], lp_ref[ok_lp], rtol=1e-10, atol=1e-10)
+    sf_c = bk.f_sf_vec(fr_v, 1.0, df_v, backend="cpp")
+    np.testing.assert_allclose(sf_c, np.clip(sp_stats.f.sf(fr_v, 1.0, df_v), 0.0, 1.0), rtol=1e-10, atol=1e-12)
+    lpe = np.log(np.linspace(0.001, 0.45, 500))
+    ds_c = bk.smyth_eb_robust_bisect(fr_v, df_v, lpe, d0_g, backend="cpp")
+    lo = np.full(500, np.log(0.1)); hi = np.full(500, np.log(d0_g))
+    lsf_lo = sp_stats.f.logsf(fr_v, df_v, 0.1)
+    for _ in range(32):
+        mid = 0.5 * (lo + hi)
+        lsf_m = sp_stats.f.logsf(fr_v, df_v, np.exp(mid))
+        hi = np.where(lsf_m < lpe, mid, hi)
+        lo = np.where(lsf_m >= lpe, mid, lo)
+    ds_ref = np.minimum(d0_g, np.where(lsf_lo < lpe, 0.0, np.exp(0.5 * (lo + hi))))
+    np.testing.assert_allclose(ds_c, ds_ref, rtol=1e-9, atol=1e-9)
+
+    bv = rng.normal(0.05, 0.3, 400); sv = rng.uniform(0.05, 0.4, 400); wv = rng.uniform(0.2, 1.0, 400)
+    r_py = mc._run_sym_cmr_em(bv[:50], sv[:50], wv[:50], float(wv[:50].sum()), -0.02, n_iter=80)
+    r_c50 = bk.sym_cmr_em(bv[:50], sv[:50], wv[:50], float(wv[:50].sum()), -0.02, n_iter=80, backend="cpp")
+    assert abs(r_c50[0] - r_py[0]) < 1e-11 and abs(r_c50[1] - r_py[1]) < 1e-9 and abs(r_c50[4] - r_py[4]) < 1e-9
+    np.testing.assert_allclose(r_c50[2], r_py[2], rtol=1e-10, atol=1e-12)
+
+    L_mat = np.exp(rng.normal(-2.0, 1.0, (400, 15)))
+    pi_c = bk.ash_squarem(L_mat, max_iter=120, backend="cpp")
+    assert abs(float(pi_c.sum()) - 1.0) < 1e-12 and np.all(pi_c >= 0.0)
+    den = np.maximum(L_mat @ pi_c, 1e-300)
+    grad = L_mat.T @ (1.0 / den)
+    gap = max(float(np.max(grad[1:])), float(grad[0] + 10.0 / max(float(pi_c[0]), 1e-300))) - (400.0 + 10.0)
+    assert gap <= 1e-4
+
+    W = rng.uniform(0.1, 10.0, (40, 300))
+    np.testing.assert_allclose(bk.row_medians(W, backend="cpp"), np.median(W, axis=1), rtol=0.0, atol=0.0)
+    E = rng.normal(0.0, 1.0, (35, 300))
+    E /= np.linalg.norm(E, axis=0, keepdims=True)
+    f2_ref = float(np.sum((E @ E.T) ** 2))
+    assert abs(bk.geff_gram_frob2(E, backend="cpp") - f2_ref) / f2_ref < 1e-12
+    inv_sdp = rng.uniform(1.0, 1.5, 35)
+    u2_c, u4_c = bk.residual_u2_u4(E, inv_sdp, None, backend="cpp")
+    U = E * inv_sdp[:, None]
+    np.testing.assert_allclose(u2_c, np.mean(U ** 2, axis=0), rtol=1e-12, atol=1e-14)
+    np.testing.assert_allclose(u4_c, np.mean(U ** 4, axis=0), rtol=1e-12, atol=1e-14)
+
+    Da, G = 36, 400
+    La = rng.uniform(5e3, 2e4, Da); ka = rng.uniform(1.0, 1.4, Da)
+    Ca = rng.poisson(La[:, None] * np.exp(rng.normal(-8.0, 1.2, G))[None, :]).astype(np.float64)
+    phia = rng.uniform(0.05, 0.3, (Da, G))
+    g_c, v_c = mc.pairwise_hodge_gauge(Ca, La, ka, phia, backend="cpp")
+    L_tot = float(La.sum()); L_rest = L_tot - La; K_tot = float(np.sum(ka * La))
+    k_rest = np.maximum((K_tot - ka * La) / L_rest, 1e-12)
+    C_aug = np.vstack([Ca, np.maximum(Ca.sum(0) - Ca, 0.0)])
+    P_aug = np.vstack([phia, np.maximum(((La**2)[:, None] * phia).sum(0) - (La**2)[:, None] * phia, 0.0) / (L_rest**2)[:, None]])
+    ps = np.column_stack([np.arange(Da, dtype=np.int32), np.arange(Da, 2 * Da, dtype=np.int32)])
+    d_ref, c_ref = bk.pairwise_shifts(C_aug, np.concatenate([La, L_rest]), np.concatenate([ka, k_rest]), P_aug, ps, backend="cpp")
+    g_ref = (1.0 - La / L_tot) * d_ref; g_ref -= float(np.mean(g_ref))
+    v_ref = (float(Da - 1) / float(Da)) / np.maximum(c_ref, 1e-8)
+    np.testing.assert_allclose(g_c, g_ref, rtol=1e-11, atol=1e-11)
+    np.testing.assert_allclose(v_c, v_ref, rtol=1e-11, atol=1e-11)
+
+
+def test_v0110_backend_numpy_never_calls_new_cpp_kernels(monkeypatch):
+    """backend='numpy' must never dispatch into any of the 9 new v0.11.0 OpenMP C++ helpers."""
+    import isocline.math_core as mc_m
+    called = []
+    helper_names = (
+        "row_medians",
+        "project_weighted_residuals",
+        "residual_u2_u4",
+        "sym_cmr_em",
+        "smyth_eb_f_logsf",
+        "smyth_eb_robust_bisect",
+        "smyth_eb_f_med",
+        "ash_squarem",
+        "geff_gram_frob2",
+    )
+    for hn in helper_names:
+        orig = getattr(mc_m, hn)
+        def _spy(*a, _hn=hn, _orig=orig, **kw):
+            called.append(_hn)
+            return _orig(*a, **kw)
+        monkeypatch.setattr(mc_m, hn, _spy)
+
+    rng = np.random.default_rng(20261226)
+    D, G, nc = 16, 1600, 24
+    base_mu = np.exp(rng.normal(2.2, 0.7, G))
+    lfc = np.zeros(G); lfc[:120] = 1.4 * np.log(2.0)
+    rows, dons, grps, cts = [], [], [], []
+    for d in range(D):
+        mu = base_mu * np.exp((lfc if d >= D // 2 else 0.0) + rng.normal(0.0, 0.25, G))
+        rows.append(rng.poisson(mu, size=(nc, G)).astype(np.float32))
+        dons.extend([f"D{d}"] * nc)
+        grps.extend(["ctrl" if d < D // 2 else "case"] * nc)
+        cts.extend(["T0" if i < nc // 2 else "T1" for i in range(nc)])
+    obs = pd.DataFrame({"d": dons, "g": pd.Categorical(grps, ["ctrl", "case"]), "ct": cts})
+    adata = ad.AnnData(X=sp.csr_matrix(np.vstack(rows)), obs=obs)
+    r1 = isocline.de(adata, "d", "~ g", "g[T.case]", basis="auto", backend="numpy")
+    r2 = isocline.de(adata, "d", "~ g", "g[T.case]", strata_key="ct", backend="numpy")
+    assert r1.table["padj"].notna().any() and r2.table["padj"].notna().any()
+    assert called == [], f"backend='numpy' leaked into C++ helpers: {sorted(set(called))}"
+
+
+def test_v0110_f_sf_and_logsf_positive_infinity():
+    """f_sf_vec and smyth_eb_f_logsf must match SciPy on +inf, -inf, nan, 0.0, and 1e12."""
+    from scipy import stats
+    from isocline import _backends as bk_m
+    F_vals = np.array([np.inf, -np.inf, np.nan, 0.0, 1e12, 4.5], dtype=np.float64)
+    df2 = np.array([10.0, 10.0, 10.0, 10.0, 10.0, 10.0], dtype=np.float64)
+    p_c = bk_m.f_sf_vec(F_vals, 1.0, df2, backend="cpp")
+    assert p_c is not None
+    assert p_c[0] == 0.0, f"f_sf_vec(+inf) returned {p_c[0]} instead of 0.0"
+    assert p_c[1] == 1.0 and p_c[2] == 1.0 and p_c[3] == 1.0
+    assert abs(p_c[4] - float(stats.f.sf(1e12, 1.0, 10.0))) < 1e-12
+    assert abs(p_c[5] - float(stats.f.sf(4.5, 1.0, 10.0))) < 1e-12
+
+    lp_c = bk_m.smyth_eb_f_logsf(F_vals, np.full(6, 5.0, dtype=np.float64), 10.0)
+    assert lp_c is not None
+    assert np.isneginf(lp_c[0]), f"smyth_eb_f_logsf(+inf) returned {lp_c[0]} instead of -inf"
+    assert lp_c[1] == 0.0 and lp_c[2] == 0.0 and lp_c[3] == 0.0
+    assert abs(lp_c[4] - float(stats.f.logsf(1e12, 5.0, 10.0))) < 1e-9
+    assert abs(lp_c[5] - float(stats.f.logsf(4.5, 5.0, 10.0))) < 1e-11
