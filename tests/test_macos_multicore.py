@@ -16,6 +16,7 @@ from __future__ import annotations
 import glob
 import os
 import pathlib
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -67,6 +68,46 @@ def _assert_bitwise_equal(a: np.ndarray, b: np.ndarray, label: str = ""):
         assert np.array_equal(a, b), f"{label}: exact mismatch"
 
 
+def _native_lib_path() -> str | None:
+    lib = bk._load_cpp_lib()
+    if lib is None:
+        return None
+    name = getattr(lib, "_name", None)
+    if name and os.path.exists(name):
+        return name
+    here = os.path.dirname(os.path.abspath(bk.__file__))
+    for pat in ("_native*.so", "_native*.pyd", "_native*.dylib"):
+        matches = sorted(glob.glob(os.path.join(here, pat)))
+        if matches:
+            return matches[0]
+    return None
+
+
+def _native_links_openmp() -> bool:
+    """Return True iff the loaded native extension links an OpenMP runtime (libgomp/libomp/libiomp/vcomp)."""
+    path = _native_lib_path()
+    if not path:
+        return False
+    if sys.platform == "darwin":
+        proc = subprocess.run(["otool", "-L", path], capture_output=True, text=True, check=True)
+        out = proc.stdout.lower()
+        return any(tok in out for tok in ("libgomp", "libomp", "libiomp"))
+    if sys.platform == "win32":
+        try:
+            with open(path, "rb") as f:
+                raw = f.read().lower()
+            return any(tok in raw for tok in (b"vcomp", b"libomp", b"libiomp", b"libgomp"))
+        except OSError:
+            return False
+    for cmd in (["ldd", path], ["readelf", "-d", path]):
+        if shutil.which(cmd[0]):
+            proc = subprocess.run(cmd, capture_output=True, text=True)
+            if proc.returncode == 0:
+                out = proc.stdout.lower()
+                return any(tok in out for tok in ("libgomp", "libomp", "libiomp"))
+    return False
+
+
 def test_macos_zero_external_openmp_linkage():
     """On macOS, compiled _native*.so must have zero libomp / Homebrew / @rpath linkage."""
     if sys.platform != "darwin":
@@ -87,40 +128,60 @@ def test_macos_zero_external_openmp_linkage():
 
 
 def test_omp_num_threads_and_isocline_num_threads_parsing(monkeypatch):
-    """pql_workers_c() must honor OMP_NUM_THREADS (incl. nested '3,1'), ISOCLINE_NUM_THREADS, and ignore invalid values."""
+    """pql_workers_c() must honor OMP_NUM_THREADS, ISOCLINE_NUM_THREADS (incl. nested '3,1'), and ignore invalid values."""
     ncpu = os.cpu_count() or 1
+    uses_openmp = _native_links_openmp()
     probe = "import isocline._backends as bk; lib = bk._load_cpp_lib(); print(lib.pql_workers_c())"
 
     cases = [
         ({"OMP_NUM_THREADS": "1"}, 1),
         ({"OMP_NUM_THREADS": "2"}, min(2, ncpu)),
         ({"OMP_NUM_THREADS": "4"}, min(4, ncpu)),
-        ({"OMP_NUM_THREADS": "3,1"}, min(3, ncpu)),
-        ({"OMP_NUM_THREADS": " 2 "}, min(2, ncpu)),
         ({"OMP_NUM_THREADS": "1", "ISOCLINE_NUM_THREADS": "2"}, min(2, ncpu)),
         ({"OMP_NUM_THREADS": "4", "ISOCLINE_NUM_THREADS": "1"}, 1),
+        ({"OMP_NUM_THREADS": "1", "ISOCLINE_NUM_THREADS": "3,1"}, min(3, ncpu)),
+        ({"OMP_NUM_THREADS": "1", "ISOCLINE_NUM_THREADS": " 2 "}, min(2, ncpu)),
     ]
+    # OpenMP 3.0+ comma-separated lists & padded whitespace in OMP_NUM_THREADS are
+    # handled by our built-in parser and libgomp, whereas MSVC /openmp (OpenMP 2.0)
+    # only parses plain integers for OMP_NUM_THREADS.
+    if not (sys.platform == "win32" and uses_openmp):
+        cases.extend([
+            ({"OMP_NUM_THREADS": "3,1"}, min(3, ncpu)),
+            ({"OMP_NUM_THREADS": " 2 "}, min(2, ncpu)),
+        ])
     for env_ov, expected in cases:
         proc = _run_py(probe, env_ov)
         assert proc.returncode == 0, proc.stderr
         got = int(proc.stdout.strip().splitlines()[-1])
         assert got == expected, f"env={env_ov}: expected pql_workers_c()={expected}, got {got}"
 
-    # Invalid/empty values must fall back cleanly to >= 1 (and == ncpu on macOS C++17 pool)
+    # Invalid/empty ISOCLINE_NUM_THREADS must be ignored cleanly (falling back to OMP_NUM_THREADS) on all OSes.
+    expected_fb = min(2, ncpu)
+    for bad_val in ("", "   ", "0", "-3", "abc", "4xyz", ",2"):
+        proc = _run_py(probe, {"OMP_NUM_THREADS": "2", "ISOCLINE_NUM_THREADS": bad_val})
+        assert proc.returncode == 0, f"ISOCLINE_NUM_THREADS={bad_val!r}: {proc.stderr}"
+        got = int(proc.stdout.strip().splitlines()[-1])
+        assert got == expected_fb, f"ISOCLINE_NUM_THREADS={bad_val!r}: expected fallback {expected_fb}, got {got}"
+
+    # Invalid/empty OMP_NUM_THREADS must fall back cleanly to >= 1 (and == ncpu on non-OpenMP pool)
     for bad_val in ("", "   ", "0", "-3", "abc", "4xyz", ",2"):
         proc = _run_py(probe, {"OMP_NUM_THREADS": bad_val})
-        assert proc.returncode == 0, f"bad_val={bad_val!r}: {proc.stderr}"
+        assert proc.returncode == 0, f"OMP_NUM_THREADS={bad_val!r}: {proc.stderr}"
         got = int(proc.stdout.strip().splitlines()[-1])
-        if sys.platform == "darwin":
-            assert got == ncpu, f"bad_val={bad_val!r}: expected fallback {ncpu}, got {got}"
+        if not uses_openmp:
+            assert got == ncpu, f"OMP_NUM_THREADS={bad_val!r}: expected fallback {ncpu}, got {got}"
         else:
             assert 1 <= got <= ncpu
 
-    # On macOS (non-OpenMP pool), in-process dynamic env updates take effect immediately
-    if sys.platform == "darwin":
-        lib = bk._load_cpp_lib()
-        assert lib is not None
-        monkeypatch.delenv("ISOCLINE_NUM_THREADS", raising=False)
+    # Dynamic in-process env updates: ISOCLINE_NUM_THREADS on all builds; OMP_NUM_THREADS on non-OpenMP pool
+    lib = bk._load_cpp_lib()
+    assert lib is not None
+    for t in (1, min(2, ncpu), min(4, ncpu), 1):
+        monkeypatch.setenv("ISOCLINE_NUM_THREADS", str(t))
+        assert lib.pql_workers_c() == t
+    monkeypatch.delenv("ISOCLINE_NUM_THREADS", raising=False)
+    if not uses_openmp:
         for t in (1, min(2, ncpu), min(4, ncpu), 1):
             monkeypatch.setenv("OMP_NUM_THREADS", str(t))
             assert lib.pql_workers_c() == t
@@ -258,7 +319,7 @@ vals_rc = np.ascontiguousarray(X_rc.data, dtype=np.uint16)
 pages = (bk._RowPage * 1)(bk._RowPage(ptr_rc.ctypes.data, cols_rc.ctypes.data, vals_rc.ctypes.data, 2))
 keys = np.arange(N_rc, dtype=np.int64) % (K_rc * D_rc)
 rows_ord = np.argsort(keys, kind="stable").astype(np.int64)
-beg = np.r_[0, np.cumsum(np.bincount(keys, minlength=K_rc * D_rc), dtype=np.int64)]
+beg = np.ascontiguousarray(np.r_[0, np.cumsum(np.bincount(keys, minlength=K_rc * D_rc), dtype=np.int64)], dtype=np.int64)
 C_rc = np.zeros((K_rc, D_rc, G_rc), dtype=np.uint32)
 # Seed amp at 2^53 + 1 so non-associative double additions would diverge across thread counts!
 amp_rc = np.full(G_rc, float(2**53), dtype=np.float64)
@@ -324,6 +385,7 @@ np.savez(out_path, **out)
             env.pop("ISOCLINE_NUM_THREADS", None)
             env["OMP_NUM_THREADS"] = str(nt)
             env["OPENBLAS_NUM_THREADS"] = "1"
+            env["MKL_NUM_THREADS"] = "1"
             env["VECLIB_MAXIMUM_THREADS"] = "1"
             proc = subprocess.run(
                 [sys.executable, script_p, npz_p],
@@ -333,7 +395,8 @@ np.savez(out_path, **out)
                 timeout=180,
             )
             assert proc.returncode == 0, f"nt={nt} failed:\n{proc.stdout}\n{proc.stderr}"
-            results[nt] = dict(np.load(npz_p))
+            with np.load(npz_p) as z:
+                results[nt] = {k: z[k] for k in z.files}
 
         ref = results[1]
         for nt in (2, 4, 8):
@@ -347,6 +410,8 @@ def test_posix_fork_safety_after_parallel_calls():
     """os.fork() after parallel C++ calls must never hang or corrupt state in parent or child."""
     if os.name == "nt" or not hasattr(os, "fork"):
         pytest.skip("POSIX os.fork() required")
+    if _native_links_openmp():
+        pytest.skip("OpenMP runtimes (libgomp/libomp) do not support os.fork() after parallel regions")
     code = r"""
 import os, sys
 import numpy as np
@@ -489,9 +554,10 @@ def thread_count():
         out = subprocess.check_output(["ps", "-M", "-p", str(os.getpid())], text=True)
         return max(0, len([ln for ln in out.splitlines() if ln.strip()]) - 1)
     if os.path.exists("/proc/self/status"):
-        for ln in open("/proc/self/status"):
-            if ln.startswith("Threads:"):
-                return int(ln.split()[1])
+        with open("/proc/self/status") as f:
+            for ln in f:
+                if ln.startswith("Threads:"):
+                    return int(ln.split()[1])
     return -1
 
 lib = bk._load_cpp_lib()

@@ -3134,7 +3134,7 @@ static inline void radix_argsort_f64_impl(int64_t n, const double *v, std::vecto
 #else
     const int64_t lanes = 1;
 #endif
-    constexpr int stride = 1 << 11;
+    static constexpr int stride = 1 << 11;
     double lo = v[0], hi = v[0];
     bool finite = true;
     for (int64_t i = 0; i < n; ++i) {
@@ -5852,7 +5852,7 @@ ISOCLINE_API void joint_global_cr2_q1_c(
 ) {
     if (N_obs <= 0 || gc <= 0 || B_act <= 0 || B_cl <= 0 || Kv <= 0) return;
     // Tile genes into contiguous cache-line blocks [g0, g1) so EVERY pass over i=0..N_obs-1 is sequential row-major!
-    constexpr int64_t GB = 4;
+    static constexpr int64_t GB = 4;
     const int64_t n_blk_g = (gc + GB - 1) / GB;
     iso_mt::parallel_region_static(n_blk_g, 4, [&](int /*tid*/, int /*nt*/, auto&& next_range) {
         std::vector<double> A_b((size_t)B_act * GB), inv_A_b((size_t)B_act * GB), bsum((size_t)B_act * GB);
@@ -6070,7 +6070,7 @@ ISOCLINE_API void project_weighted_residuals_c(
     double* col_norms_out     // (G,) or nullptr
 ) {
     if (D <= 0 || G <= 0 || !res_dg || !W_dg || !R_out) return;
-    constexpr int64_t GB = 32;
+    static constexpr int64_t GB = 32;
     const int64_t n_blk = (G + GB - 1) / GB;
     iso_mt::parallel_region_static(n_blk, 4, [&](int /*tid*/, int /*nt*/, auto&& next_range) {
         std::vector<double> qt_y((size_t)std::max(p_q, (int64_t)1) * GB);
