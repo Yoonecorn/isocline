@@ -538,17 +538,52 @@ static inline void parallel_for_dynamic(int64_t n, int64_t chunk, Fn&& body, int
 #endif
 }
 
+struct RangeCursor {
+    std::atomic<int64_t>* cursor = nullptr;
+    int64_t end = 0;
+    int64_t step = 1;
+    int64_t single_lo = 0;
+    int64_t single_hi = 0;
+    bool done = false;
+
+    static inline RangeCursor single(int64_t lo, int64_t hi) noexcept {
+        RangeCursor r;
+        r.single_lo = lo;
+        r.single_hi = hi;
+        r.done = (lo >= hi);
+        return r;
+    }
+
+    static inline RangeCursor chunked(std::atomic<int64_t>* cur, int64_t n, int64_t ch) noexcept {
+        RangeCursor r;
+        r.cursor = cur;
+        r.end = n;
+        r.step = ch;
+        return r;
+    }
+
+    inline bool operator()(int64_t& lo, int64_t& hi) noexcept {
+        if (cursor) {
+            const int64_t start = cursor->fetch_add(step, std::memory_order_relaxed);
+            if (start >= end) return false;
+            lo = start;
+            hi = std::min<int64_t>(start + step, end);
+            return true;
+        }
+        if (done) return false;
+        done = true;
+        lo = single_lo;
+        hi = single_hi;
+        return true;
+    }
+};
+
 template <typename WorkerFn>
 static inline void parallel_region_static(int64_t n, int64_t grain, WorkerFn&& worker_fn, int max_workers = 0) {
     const int nw = plan_workers(n, grain, max_workers);
     if (nw <= 0) return;
     if (nw == 1) {
-        bool done = false;
-        auto next_range = [&](int64_t& lo, int64_t& hi) -> bool {
-            if (done) return false;
-            done = true; lo = 0; hi = n;
-            return true;
-        };
+        RangeCursor next_range = RangeCursor::single(0, n);
         worker_fn(0, 1, next_range);
         return;
     }
@@ -561,12 +596,7 @@ static inline void parallel_region_static(int64_t n, int64_t grain, WorkerFn&& w
         const int64_t rem = n % nt;
         const int64_t my_lo = static_cast<int64_t>(tid) * base + std::min<int64_t>(tid, rem);
         const int64_t my_hi = my_lo + base + (tid < rem ? 1 : 0);
-        bool done = (my_lo >= my_hi);
-        auto next_range = [&](int64_t& lo, int64_t& hi) -> bool {
-            if (done) return false;
-            done = true; lo = my_lo; hi = my_hi;
-            return true;
-        };
+        RangeCursor next_range = RangeCursor::single(my_lo, my_hi);
         worker_fn(tid, nt, next_range);
     }
 #else
@@ -575,13 +605,7 @@ static inline void parallel_region_static(int64_t n, int64_t grain, WorkerFn&& w
     const int64_t chunk = std::max<int64_t>(g, (n - 1) / target_chunks + 1);
     alignas(128) std::atomic<int64_t> cursor{0};
     dispatch(nw, [&](int tid, int nt) {
-        auto next_range = [&](int64_t& lo, int64_t& hi) -> bool {
-            const int64_t start = cursor.fetch_add(chunk, std::memory_order_relaxed);
-            if (start >= n) return false;
-            lo = start;
-            hi = std::min<int64_t>(start + chunk, n);
-            return true;
-        };
+        RangeCursor next_range = RangeCursor::chunked(&cursor, n, chunk);
         worker_fn(tid, nt, next_range);
     });
 #endif
@@ -593,12 +617,7 @@ static inline void parallel_region_dynamic(int64_t n, int64_t chunk, WorkerFn&& 
     const int nw = plan_workers(n, ch, max_workers);
     if (nw <= 0) return;
     if (nw == 1) {
-        bool done = false;
-        auto next_range = [&](int64_t& lo, int64_t& hi) -> bool {
-            if (done) return false;
-            done = true; lo = 0; hi = n;
-            return true;
-        };
+        RangeCursor next_range = RangeCursor::single(0, n);
         worker_fn(0, 1, next_range);
         return;
     }
@@ -608,24 +627,12 @@ static inline void parallel_region_dynamic(int64_t n, int64_t chunk, WorkerFn&& 
     {
         const int tid = omp_get_thread_num();
         const int nt = omp_get_num_threads();
-        auto next_range = [&](int64_t& lo, int64_t& hi) -> bool {
-            const int64_t start = cursor.fetch_add(ch, std::memory_order_relaxed);
-            if (start >= n) return false;
-            lo = start;
-            hi = std::min<int64_t>(start + ch, n);
-            return true;
-        };
+        RangeCursor next_range = RangeCursor::chunked(&cursor, n, ch);
         worker_fn(tid, nt, next_range);
     }
 #else
     dispatch(nw, [&](int tid, int nt) {
-        auto next_range = [&](int64_t& lo, int64_t& hi) -> bool {
-            const int64_t start = cursor.fetch_add(ch, std::memory_order_relaxed);
-            if (start >= n) return false;
-            lo = start;
-            hi = std::min<int64_t>(start + ch, n);
-            return true;
-        };
+        RangeCursor next_range = RangeCursor::chunked(&cursor, n, ch);
         worker_fn(tid, nt, next_range);
     });
 #endif
@@ -1603,7 +1610,7 @@ void accumulate_csr_chunk_impl(
     };
     const int nw_chk = iso_mt::plan_workers(n_chunk, 256);
     std::vector<ChunkAcc> chk_accs(static_cast<size_t>(std::max(nw_chk, 1)));
-    iso_mt::parallel_region_static(n_chunk, 256, [&](int tid, int /*nt*/, auto&& next_range) {
+    iso_mt::parallel_region_static(n_chunk, 256, [&](int tid, int /*nt*/, iso_mt::RangeCursor& next_range) {
         int64_t l_nf = 0, l_neg = 0, l_nonint = 0, l_chk = 0;
         int64_t lo = 0, hi = 0;
         while (next_range(lo, hi)) {
@@ -1714,7 +1721,7 @@ void accumulate_psi_chunk_impl(
     // in thread-local O(G) scratch, then combine q_buf[g] - 2*(C[k,d,g]/L[k,d])*cye_buf[g] once
     // per donor: gives bit-exact cell-order permutation invariance AND eliminates c_ptr[g] lookups
     // from the inner nonzero loop!
-    iso_mt::parallel_region_dynamic(K, 1, [&](int /*tid*/, int /*nt*/, auto&& next_range) {
+    iso_mt::parallel_region_dynamic(K, 1, [&](int /*tid*/, int /*nt*/, iso_mt::RangeCursor& next_range) {
         std::vector<double> q_buf((size_t)G, 0.0);
         std::vector<double> cye_buf((size_t)G, 0.0);
         int64_t klo = 0, khi = 0;
@@ -1764,6 +1771,8 @@ void accumulate_psi_chunk_impl(
         }
     });
 }
+
+constexpr int kRadixHistStride = 1 << 11;
 
 } // namespace
 
@@ -1908,7 +1917,7 @@ static inline void csr_scaled_ata_block_impl(
         local_buf.assign(static_cast<size_t>(n_blk) * stride_blk, 0.0);
         buf_ptr = local_buf.data();
     }
-    iso_mt::parallel_region_static(n_blk, 1, [&](int /*tid*/, int /*nt*/, auto&& next_range) {
+    iso_mt::parallel_region_static(n_blk, 1, [&](int /*tid*/, int /*nt*/, iso_mt::RangeCursor& next_range) {
         std::vector<double> dot_buf(static_cast<size_t>(B), 0.0);
         double* dot = dot_buf.data();
         int64_t blo = 0, bhi = 0;
@@ -2107,7 +2116,7 @@ ISOCLINE_API void solve_firth_qlf_c(
     std::vector<double> logL((size_t)D);
     for (int64_t d = 0; d < D; ++d) logL[d] = std::log(std::max(L[d], 1e-12));
 
-    iso_mt::parallel_region_static(G, 16, [&](int /*tid*/, int /*nt*/, auto&& next_range) {
+    iso_mt::parallel_region_static(G, 16, [&](int /*tid*/, int /*nt*/, iso_mt::RangeCursor& next_range) {
         std::vector<double> y0((size_t)D), beta(p), beta0(p0), mu((size_t)D), eta_f((size_t)D), w((size_t)D);
         std::vector<double> F_full((size_t)p * p), F_inv((size_t)p * p), dF((size_t)p * p), M_mat((size_t)p * p), M_pow((size_t)p * p), M_tmp((size_t)p * p);
         std::vector<double> F_null((size_t)p0 * p0), F_null_inv((size_t)p0 * p0);
@@ -2422,7 +2431,7 @@ ISOCLINE_API void solve_block_firth_qlf_c(
     std::vector<double> logL((size_t)D);
     for (int64_t d = 0; d < D; ++d) logL[d] = std::log(std::max(L[d], 1e-12));
 
-    iso_mt::parallel_region_dynamic(G, 1, [&](int /*tid*/, int /*nt*/, auto&& next_range) {
+    iso_mt::parallel_region_dynamic(G, 1, [&](int /*tid*/, int /*nt*/, iso_mt::RangeCursor& next_range) {
         std::vector<double> y0((size_t)D), alpha((size_t)B), A_b((size_t)B), sum_sc_b((size_t)B), sum_wxb_b((size_t)B);
         std::vector<double> beta(p), beta0(std::max(p0, 1)), mu((size_t)D), w((size_t)D), sc((size_t)D);
         std::vector<double> xbar_full((size_t)B * p), xt_full((size_t)D * p);
@@ -2849,7 +2858,7 @@ ISOCLINE_API void pairwise_shifts_c(
     double* curvs_out         // (n_pairs,)
 ) {
     (void)D;
-    iso_mt::parallel_region_dynamic(n_pairs, 1, [&](int /*tid*/, int /*nt*/, auto&& next_range) {
+    iso_mt::parallel_region_dynamic(n_pairs, 1, [&](int /*tid*/, int /*nt*/, iso_mt::RangeCursor& next_range) {
         std::vector<double> lr_buf;
         lr_buf.reserve((size_t)G);
         PairGenePrecomp pg;
@@ -3134,7 +3143,6 @@ static inline void radix_argsort_f64_impl(int64_t n, const double *v, std::vecto
 #else
     const int64_t lanes = 1;
 #endif
-    static constexpr int stride = 1 << 11;
     double lo = v[0], hi = v[0];
     bool finite = true;
     for (int64_t i = 0; i < n; ++i) {
@@ -3153,7 +3161,7 @@ static inline void radix_argsort_f64_impl(int64_t n, const double *v, std::vecto
         return;
     }
     sc.temp.resize(n);
-    sc.offsets.resize(lanes * stride);
+    sc.offsets.resize(lanes * kRadixHistStride);
     auto *src = sc.temp.data();
     auto *dst = ord.data();
     auto *rows = sc.offsets.data();
@@ -3168,21 +3176,21 @@ static inline void radix_argsort_f64_impl(int64_t n, const double *v, std::vecto
 #if defined(_OPENMP) && (_OPENMP >= 201511)
 #pragma omp taskloop if (lanes > 1) grainsize(1)
         for (int64_t l = 0; l < lanes; ++l) {
-            auto *h = rows + stride * l;
+            auto *h = rows + kRadixHistStride * l;
             std::fill(h, h + mask + 1, 0);
             for (int64_t i = (n * l) / lanes; i < (n * (l + 1)) / lanes; ++i)
                 ++h[(static_cast<uint64_t>(src[i]) >> shift) & mask];
         }
 #elif !defined(_OPENMP)
         iso_mt::parallel_for_static(lanes, [&](int64_t l) {
-            auto *h = rows + stride * l;
+            auto *h = rows + kRadixHistStride * l;
             std::fill(h, h + mask + 1, 0);
             for (int64_t i = (n * l) / lanes; i < (n * (l + 1)) / lanes; ++i)
                 ++h[(static_cast<uint64_t>(src[i]) >> shift) & mask];
         });
 #else
         for (int64_t l = 0; l < lanes; ++l) {
-            auto *h = rows + stride * l;
+            auto *h = rows + kRadixHistStride * l;
             std::fill(h, h + mask + 1, 0);
             for (int64_t i = (n * l) / lanes; i < (n * (l + 1)) / lanes; ++i)
                 ++h[(static_cast<uint64_t>(src[i]) >> shift) & mask];
@@ -3191,7 +3199,7 @@ static inline void radix_argsort_f64_impl(int64_t n, const double *v, std::vecto
         int64_t off = 0;
         for (int b = 0; b <= mask; ++b)
             for (int64_t l = 0; l < lanes; ++l) {
-                auto &h = rows[l * stride + b];
+                auto &h = rows[l * kRadixHistStride + b];
                 auto c = h;
                 h = off;
                 off += c;
@@ -3199,7 +3207,7 @@ static inline void radix_argsort_f64_impl(int64_t n, const double *v, std::vecto
 #if defined(_OPENMP) && (_OPENMP >= 201511)
 #pragma omp taskloop if (lanes > 1) grainsize(1)
         for (int64_t l = 0; l < lanes; ++l) {
-            auto *h = rows + stride * l;
+            auto *h = rows + kRadixHistStride * l;
             for (int64_t i = (n * l) / lanes; i < (n * (l + 1)) / lanes; ++i) {
                 auto x = src[i];
                 dst[h[(static_cast<uint64_t>(x) >> shift) & mask]++] = x;
@@ -3207,7 +3215,7 @@ static inline void radix_argsort_f64_impl(int64_t n, const double *v, std::vecto
         }
 #elif !defined(_OPENMP)
         iso_mt::parallel_for_static(lanes, [&](int64_t l) {
-            auto *h = rows + stride * l;
+            auto *h = rows + kRadixHistStride * l;
             for (int64_t i = (n * l) / lanes; i < (n * (l + 1)) / lanes; ++i) {
                 auto x = src[i];
                 dst[h[(static_cast<uint64_t>(x) >> shift) & mask]++] = x;
@@ -3215,7 +3223,7 @@ static inline void radix_argsort_f64_impl(int64_t n, const double *v, std::vecto
         });
 #else
         for (int64_t l = 0; l < lanes; ++l) {
-            auto *h = rows + stride * l;
+            auto *h = rows + kRadixHistStride * l;
             for (int64_t i = (n * l) / lanes; i < (n * (l + 1)) / lanes; ++i) {
                 auto x = src[i];
                 dst[h[(static_cast<uint64_t>(x) >> shift) & mask]++] = x;
@@ -3573,7 +3581,7 @@ ISOCLINE_API void proposals_search_batch_c(
             : 1;
         run_dir(0, v_cur, obj, fty, ord, y_cur, y_prev, rsc);
     } else {
-        iso_mt::parallel_region_dynamic(n_dirs, 1, [&](int /*tid*/, int /*nt*/, auto&& next_range) {
+        iso_mt::parallel_region_dynamic(n_dirs, 1, [&](int /*tid*/, int /*nt*/, iso_mt::RangeCursor& next_range) {
             std::vector<double> v_cur, obj, fty(r_F);
             std::vector<int64_t> ord;
             std::vector<uint8_t> y_cur, y_prev;
@@ -3977,7 +3985,7 @@ ISOCLINE_API void pair1d_eb_qda_vote_c(
     int64_t* s_out            // (N,)
 ) {
     const double inv_dp = (d_perp > 0) ? (1.0 / (double)d_perp) : 0.0;
-    iso_mt::parallel_region_static(N, 64, [&](int /*tid*/, int /*nt*/, auto&& next_range) {
+    iso_mt::parallel_region_static(N, 64, [&](int /*tid*/, int /*nt*/, iso_mt::RangeCursor& next_range) {
         std::vector<double> wins((size_t)K, 0.0);
         int64_t ilo = 0, ihi = 0;
         while (next_range(ilo, ihi)) {
@@ -4504,7 +4512,7 @@ extern "C" ISOCLINE_API void iso_window_moments(int64_t n, int64_t g, int64_t ro
     for (int64_t r = 0; r < n; ++r)
         if (d[r] >= 0)
             a[next[d[r]]++] = r;
-    iso_mt::parallel_region_static(don, 1, [&](int /*tid*/, int /*nt*/, auto&& next_range) {
+    iso_mt::parallel_region_static(don, 1, [&](int /*tid*/, int /*nt*/, iso_mt::RangeCursor& next_range) {
         std::vector<double> scratch(3 * g);
         int64_t jlo = 0, jhi = 0;
         while (next_range(jlo, jhi)) {
@@ -4576,7 +4584,7 @@ int64_t star_winner(int64_t n, int64_t k, int64_t g, int64_t m, int64_t dp, int6
     };
     const int nw_stars = iso_mt::plan_workers(n, 64);
     std::vector<StarCount> star_counts(static_cast<size_t>(std::max(nw_stars, 1)));
-    iso_mt::parallel_region_static(n, 64, [&](int tid, int /*nt*/, auto&& next_range) {
+    iso_mt::parallel_region_static(n, 64, [&](int tid, int /*nt*/, iso_mt::RangeCursor& next_range) {
         std::vector<double> score(k, 0.), sum(k, 0.);
         std::vector<int64_t> left(k);
         int64_t local_stars = 0;
@@ -4698,7 +4706,7 @@ iso_reduce_counts(int64_t G, int64_t K, int64_t D, int64_t pass, int64_t span, i
             return;
         std::vector<std::vector<uint64_t>> all_s2(amp ? static_cast<size_t>(nw) : 0);
         std::vector<std::vector<uint64_t>> all_nnz(seen ? static_cast<size_t>(nw) : 0);
-        iso_mt::parallel_region_dynamic(KD, 1, [&](int tid, int /*nt*/, auto&& next_range) {
+        iso_mt::parallel_region_dynamic(KD, 1, [&](int tid, int /*nt*/, iso_mt::RangeCursor& next_range) {
             uint64_t *s2_ptr = nullptr;
             uint64_t *nnz_ptr = nullptr;
             if (amp) {
@@ -4747,7 +4755,7 @@ iso_reduce_counts(int64_t G, int64_t K, int64_t D, int64_t pass, int64_t span, i
     } else {
         if (!valid)
             return;
-        iso_mt::parallel_region_dynamic(K, 1, [&](int /*tid*/, int /*nt*/, auto&& next_range) {
+        iso_mt::parallel_region_dynamic(K, 1, [&](int /*tid*/, int /*nt*/, iso_mt::RangeCursor& next_range) {
             std::vector<uint64_t> q(G), t(G);
             int64_t klo = 0, khi = 0;
             while (next_range(klo, khi)) {
@@ -4808,7 +4816,7 @@ extern "C" ISOCLINE_API void iso_level_contraction(int64_t n, int64_t g, const R
 extern "C" ISOCLINE_API void iso_leaf_signal(int64_t g, int64_t k, int64_t span, int64_t start,
                                              int64_t low, const RowPage *pages, const int64_t *begin,
                                              const int64_t *rows, const double *weight, double *out) {
-    iso_mt::parallel_region_dynamic(k, 1, [&](int /*tid*/, int /*nt*/, auto&& next_range) {
+    iso_mt::parallel_region_dynamic(k, 1, [&](int /*tid*/, int /*nt*/, iso_mt::RangeCursor& next_range) {
         std::vector<double> partial(g);
         int64_t jlo = 0, jhi = 0;
         while (next_range(jlo, jhi)) {
@@ -5117,6 +5125,14 @@ static inline double iso_f_ppf_half(double d1, double d2) {
     return d2 * (1.0 - x) / (d1 * x);
 }
 
+constexpr double kSymCmrInvVt[7] = {
+    1.0 / 5.0, 1.0 / 17.0, 1.0 / 65.0, 1.0 / 257.0,
+    1.0 / 1025.0, 1.0 / 4097.0, 1.0 / 16385.0
+};
+constexpr double kSymCmrInvR2Pi = 0.39894228040143267794;
+constexpr int64_t kJointCr2GB = 4;
+constexpr int64_t kProjResidGB = 32;
+
 } // anonymous namespace
 
 extern "C" {
@@ -5221,19 +5237,14 @@ ISOCLINE_API void sym_cmr_em_c(
     double* ll_out
 ) {
     if (n <= 0 || !bv || !sv || !wv || !wg_out) return;
-    static constexpr double inv_vt[7] = {
-        1.0 / 5.0, 1.0 / 17.0, 1.0 / 65.0, 1.0 / 257.0,
-        1.0 / 1025.0, 1.0 / 4097.0, 1.0 / 16385.0
-    };
-    static constexpr double inv_r2pi = 0.39894228040143267794;
     static const double base_scale[7] = {
-        2.0 * inv_r2pi / std::sqrt(5.0),
-        2.0 * inv_r2pi / std::sqrt(17.0),
-        2.0 * inv_r2pi / std::sqrt(65.0),
-        2.0 * inv_r2pi / std::sqrt(257.0),
-        2.0 * inv_r2pi / std::sqrt(1025.0),
-        2.0 * inv_r2pi / std::sqrt(4097.0),
-        2.0 * inv_r2pi / std::sqrt(16385.0),
+        2.0 * kSymCmrInvR2Pi / std::sqrt(5.0),
+        2.0 * kSymCmrInvR2Pi / std::sqrt(17.0),
+        2.0 * kSymCmrInvR2Pi / std::sqrt(65.0),
+        2.0 * kSymCmrInvR2Pi / std::sqrt(257.0),
+        2.0 * kSymCmrInvR2Pi / std::sqrt(1025.0),
+        2.0 * kSymCmrInvR2Pi / std::sqrt(4097.0),
+        2.0 * kSymCmrInvR2Pi / std::sqrt(16385.0),
     };
     std::vector<double> inv_s(n), inv_s2(n);
     for (int64_t i = 0; i < n; ++i) {
@@ -5264,7 +5275,7 @@ ISOCLINE_API void sym_cmr_em_c(
     for (int it = 0; it < n_iter; ++it) {
         double bs_pi[7];
         for (int k = 0; k < 7; ++k) bs_pi[k] = base_scale[k] * pi_sym[k];
-        const double pi0_c = pi0 * inv_r2pi;
+        const double pi0_c = pi0 * kSymCmrInvR2Pi;
 
         iso_mt::parallel_for_static(n_blk, [&](int64_t b) {
             const int64_t lo = b * blk_base + std::min<int64_t>(b, blk_rem);
@@ -5280,7 +5291,7 @@ ISOCLINE_API void sym_cmr_em_c(
                 double bp[7];
                 double den = num0;
                 for (int k = 0; k < 7; ++k) {
-                    const double a = z2 * inv_vt[k];
+                    const double a = z2 * kSymCmrInvVt[k];
                     const double v = bs_pi[k] * std::exp(-0.5 * (a < 700.0 ? a : 700.0));
                     bp[k] = v;
                     den += v;
@@ -5338,7 +5349,7 @@ ISOCLINE_API void sym_cmr_em_c(
     // Final log-likelihood (canonical fixed-block reduction)
     double bs_pi[7];
     for (int k = 0; k < 7; ++k) bs_pi[k] = base_scale[k] * pi_sym[k];
-    const double pi0_c = pi0 * inv_r2pi;
+    const double pi0_c = pi0 * kSymCmrInvR2Pi;
     iso_mt::parallel_for_static(n_blk, [&](int64_t b) {
         const int64_t lo = b * blk_base + std::min<int64_t>(b, blk_rem);
         const int64_t hi = lo + blk_base + (b < blk_rem ? 1 : 0);
@@ -5349,7 +5360,7 @@ ISOCLINE_API void sym_cmr_em_c(
             const double z2_c = z2 < 700.0 ? z2 : 700.0;
             double den = pi0_c * std::exp(-0.5 * z2_c);
             for (int k = 0; k < 7; ++k) {
-                const double a = z2 * inv_vt[k];
+                const double a = z2 * kSymCmrInvVt[k];
                 den += bs_pi[k] * std::exp(-0.5 * (a < 700.0 ? a : 700.0));
             }
             if (den < 1e-300) den = 1e-300;
@@ -5497,7 +5508,7 @@ ISOCLINE_API void row_medians_c(
     double* out
 ) {
     if (D <= 0 || G <= 0 || !W_dg || !out) return;
-    iso_mt::parallel_region_static(D, 1, [&](int /*tid*/, int /*nt*/, auto&& next_range) {
+    iso_mt::parallel_region_static(D, 1, [&](int /*tid*/, int /*nt*/, iso_mt::RangeCursor& next_range) {
         std::vector<double> buf((size_t)G);
         int64_t dlo = 0, dhi = 0;
         while (next_range(dlo, dhi)) {
@@ -5623,7 +5634,7 @@ ISOCLINE_API void pairwise_shifts_star_c(
     }, 64);
 
     const bool has_off = (off_a != nullptr);
-    iso_mt::parallel_region_dynamic(Da, 1, [&](int /*tid*/, int /*nt*/, auto&& next_range) {
+    iso_mt::parallel_region_dynamic(Da, 1, [&](int /*tid*/, int /*nt*/, iso_mt::RangeCursor& next_range) {
         std::vector<double> lr_buf;
         lr_buf.reserve((size_t)G);
         PairGenePrecomp pg;
@@ -5852,23 +5863,22 @@ ISOCLINE_API void joint_global_cr2_q1_c(
 ) {
     if (N_obs <= 0 || gc <= 0 || B_act <= 0 || B_cl <= 0 || Kv <= 0) return;
     // Tile genes into contiguous cache-line blocks [g0, g1) so EVERY pass over i=0..N_obs-1 is sequential row-major!
-    static constexpr int64_t GB = 4;
-    const int64_t n_blk_g = (gc + GB - 1) / GB;
-    iso_mt::parallel_region_static(n_blk_g, 4, [&](int /*tid*/, int /*nt*/, auto&& next_range) {
-        std::vector<double> A_b((size_t)B_act * GB), inv_A_b((size_t)B_act * GB), bsum((size_t)B_act * GB);
-        std::vector<double> Aj((size_t)N_obs * GB), u_res((size_t)N_obs * GB);
-        std::vector<double> num_rc((size_t)B_cl * GB), den_rc((size_t)B_cl * GB);
-        std::vector<double> psi_cl((size_t)B_cl * GB), v_cl((size_t)B_cl * GB);
-        std::vector<double> S_cb((size_t)n_cb * GB), ssum((size_t)Kv * GB);
-        std::vector<double> Xbar_b((size_t)p_blk * (size_t)B_act * GB);
-        std::vector<double> Xt_c((size_t)B_cl * (size_t)p_blk * GB);
-        std::vector<double> fc_blk((size_t)p_blk * GB);
+    const int64_t n_blk_g = (gc + kJointCr2GB - 1) / kJointCr2GB;
+    iso_mt::parallel_region_static(n_blk_g, 4, [&](int /*tid*/, int /*nt*/, iso_mt::RangeCursor& next_range) {
+        std::vector<double> A_b((size_t)B_act * kJointCr2GB), inv_A_b((size_t)B_act * kJointCr2GB), bsum((size_t)B_act * kJointCr2GB);
+        std::vector<double> Aj((size_t)N_obs * kJointCr2GB), u_res((size_t)N_obs * kJointCr2GB);
+        std::vector<double> num_rc((size_t)B_cl * kJointCr2GB), den_rc((size_t)B_cl * kJointCr2GB);
+        std::vector<double> psi_cl((size_t)B_cl * kJointCr2GB), v_cl((size_t)B_cl * kJointCr2GB);
+        std::vector<double> S_cb((size_t)n_cb * kJointCr2GB), ssum((size_t)Kv * kJointCr2GB);
+        std::vector<double> Xbar_b((size_t)p_blk * (size_t)B_act * kJointCr2GB);
+        std::vector<double> Xt_c((size_t)B_cl * (size_t)p_blk * kJointCr2GB);
+        std::vector<double> fc_blk((size_t)p_blk * kJointCr2GB);
 
         int64_t bglo = 0, bghi = 0;
         while (next_range(bglo, bghi)) {
         for (int64_t bg = bglo; bg < bghi; ++bg) {
-            const int64_t g0 = bg * GB;
-            const int64_t w = std::min(GB, gc - g0);
+            const int64_t g0 = bg * kJointCr2GB;
+            const int64_t w = std::min(kJointCr2GB, gc - g0);
             const size_t W = (size_t)w;
 
             std::fill(A_b.begin(), A_b.begin() + (size_t)B_act * W, 0.0);
@@ -5996,7 +6006,7 @@ ISOCLINE_API void joint_global_cr2_q1_c(
                 double* ss_row = ssum.data() + (size_t)k * W;
                 for (int64_t j = 0; j < w; ++j) ss_row[j] *= inv_cnt;
             }
-            double vg_arr[GB] = {0};
+            double vg_arr[kJointCr2GB] = {0};
             for (int64_t i = 0; i < N_obs; ++i) {
                 const double vds = v_donor_s[i];
                 if (vds > 0.0) {
@@ -6024,7 +6034,7 @@ ISOCLINE_API void joint_global_cr2_q1_c(
                 }
             }
 
-            double v_clus[GB] = {0}, v_exp[GB] = {0};
+            double v_clus[kJointCr2GB] = {0}, v_exp[kJointCr2GB] = {0};
             for (int64_t c = 0; c < B_cl; ++c) {
                 const double* pc_row = psi_cl.data() + (size_t)c * W;
                 double* vc_row = v_cl.data() + (size_t)c * W;
@@ -6070,16 +6080,15 @@ ISOCLINE_API void project_weighted_residuals_c(
     double* col_norms_out     // (G,) or nullptr
 ) {
     if (D <= 0 || G <= 0 || !res_dg || !W_dg || !R_out) return;
-    static constexpr int64_t GB = 32;
-    const int64_t n_blk = (G + GB - 1) / GB;
-    iso_mt::parallel_region_static(n_blk, 4, [&](int /*tid*/, int /*nt*/, auto&& next_range) {
-        std::vector<double> qt_y((size_t)std::max(p_q, (int64_t)1) * GB);
-        std::vector<double> yw((size_t)D * GB);
+    const int64_t n_blk = (G + kProjResidGB - 1) / kProjResidGB;
+    iso_mt::parallel_region_static(n_blk, 4, [&](int /*tid*/, int /*nt*/, iso_mt::RangeCursor& next_range) {
+        std::vector<double> qt_y((size_t)std::max(p_q, (int64_t)1) * kProjResidGB);
+        std::vector<double> yw((size_t)D * kProjResidGB);
         int64_t bglo = 0, bghi = 0;
         while (next_range(bglo, bghi)) {
         for (int64_t bg = bglo; bg < bghi; ++bg) {
-            const int64_t g0 = bg * GB;
-            const int64_t w = std::min(GB, G - g0);
+            const int64_t g0 = bg * kProjResidGB;
+            const int64_t w = std::min(kProjResidGB, G - g0);
             const size_t W = (size_t)w;
             if (p_q > 0) std::fill(qt_y.begin(), qt_y.begin() + (size_t)p_q * W, 0.0);
             for (int64_t d = 0; d < D; ++d) {
@@ -6096,7 +6105,7 @@ ISOCLINE_API void project_weighted_residuals_c(
                     }
                 }
             }
-            double cn[GB] = {0};
+            double cn[kProjResidGB] = {0};
             for (int64_t d = 0; d < D; ++d) {
                 const double* yr = yw.data() + (size_t)d * W;
                 double* ro = R_out + (size_t)d * (size_t)G + (size_t)g0;
