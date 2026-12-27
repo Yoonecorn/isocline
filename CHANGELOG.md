@@ -2,6 +2,17 @@
 
 All notable changes to Isocline (`isocline`).
 
+## [1.0.0] - 2026-12-26
+
+### Added
+- **Unified one-model convex log-normal-Poisson core (`evidence.py`, `_design.py`, `_scale.py`, `_core_cpp.cpp`):** Replaces the multi-stage heuristic pipeline (`9/11` legacy constant cliffs retired) with a single exact empirical-Bayes convex log-normal-Poisson marginal likelihood, exact likelihood-ratio distance in the sparse-arm zero-point finder initialized by Venter's shortest-interval mode (`test_v100_venter_asym45_mode_initializer`, cutting 45% one-sided DE asymmetry FDP from `50.2%` to `5.57%` with zero regression across 83/84 other benchmark metrics), and exact multi-group reference-level invariance (`0.000000` on both `auto` and `strata_key`).
+- **8-lane SIMD C++/OpenMP acceleration (`_core_cpp.cpp`):** Multi-versioned AVX-512 / AVX2 / scalar 8-lane SIMD kernels plus adaptive posterior-support quadrature delivering `1.35x–7.42x` speedups over `v0.11.0` (`1.0M auto` `56.5s -> 20.5s` at `-280 MiB` RAM, `300k K=35 strata_key` `213.0s -> 62.7s` at `-309 MiB` RAM, `Airway paired` `5.61s -> 0.76s` [`7.42x`], backed `1.1M CSR` `35.0s -> 26.0s` [`1.35x`] at `-153 MiB` RAM; `mixed_6w` runs `3.74s -> 4.94s` at `-108 MB` lower RAM).
+- **Variance-calibrated within-donor spread & amplification estimation (`copies_per_molecule`, `_pairs`):** LAD Fano-intercept per-donor copy-number amplification estimation, free-intercept donor-gene depth regression, and non-subtracted positive background-offset pair likelihood (`test_v100_planted_level_de_does_not_inflate_pval_disp`, `test_v100_w4b_asymmetric_pcr_and_spread_twins`, `test_v100_unequal_cell_counts_zero_disp_false_calls`), cutting asymmetric PCR spread false calls `1,182 / 1,066 -> 0 / 2` and achieving `0 / 24,940` untouched dispersion false calls on 1.0M-cell planted-DE cohorts and `0` on 120-donor unequal-cell nulls.
+- **Hardening, C++ ABI/UB sanitization & migration ergonomics:** Eliminates AVX-512 `target_clones` ABI mismatches in `Pairs::along` (`LAW_MEMBER take_pt`) and `law_ratios` (split OpenMP host from leaf `LAW_SIMD law_ratios_vec`), switches SIMD `vexp`/`vlog` shifts to unsigned 64-bit vectors (`U`), fixes `law_apart_c` gene-index alignment when `C > 0 & wt == 0` (`test_v100_law_apart_zero_weight_nonzero_count_parity`), hardens `law_table_c` & `Pairs::along` loop bounds (`test_v100_law_table_endpoint_peak_bounds`), enforces `c_contiguous` C ABI arrays (`test_v100_binary_multistate_standard_average_cpp_numpy_parity`), adds identical-copy duplicated-arm null check (`test_v100_duplicated_arm_identical_copy_zero_fp`), adds thread-local `force_numpy_backend` isolation covering `bulk()`, `de(strata_key=)`, `de(basis='auto')`, and `cell_isoclines()` (`test_v100_backend_numpy_zero_cpp_calls`), preserves deprecated no-op `compute_stratum_shrink=None` on `isocline.de()` (`test_v100_compute_stratum_shrink_deprecated_noop`), compiles with `0` warnings under `clang++ -Wall -Wextra` and `g++ -Wall` and `0` unguarded OpenMP > 2.0 pragmas, and passes genuinely active `LD_PRELOAD=libasan.so:libubsan.so` (`assert _load_cpp_lib() is not None`) and `g++ -O0` suites.
+
+### Removed
+- Retired legacy multi-stage helpers (`src/isocline/_estimability.py`, `src/isocline/_tournament.py`) and obsolete internal-helper tests (`tests/test_binary_aggregation.py`, `tests/test_compressed_ownership.py`, `tests/test_kurtosis_leverage_one.py`, `tests/test_memory_contract.py`, `tests/test_mixed_tiles.py`).
+
 ## [0.11.0] - 2026-12-26
 
 ### Added

@@ -6,13 +6,12 @@ import ctypes
 import shutil
 import tempfile
 import weakref
-from types import SimpleNamespace
 
 import numpy as np
 import scipy.sparse as sp
 
 from ._backends import _arguments, _RowPage
-from .math_core import canonicalize_sparse_checked
+from .math_core import canonicalize_sparse_checked, read_rows
 
 # In units of records, not a statistical condition. Leave room to decode one
 # page, several sparse products and the accumulator alongside the active page.
@@ -393,60 +392,15 @@ class RowWindows:
             )
         return first, keep, pages
 
-    def wave(self, columns, axes):
-        assert self.lengths is not None and axes.shape[1] == self.shape[1]
-        assert len(columns) == self.shape[0] and columns.max() < len(axes)
-        out = np.empty(self.shape[0])
-        axes = np.ascontiguousarray(axes, dtype=np.float64)
-        col = np.ascontiguousarray(columns, dtype=np.int32)
-        f = self.lib.iso_level_contraction
+    def near(self, rows):
+        return self, rows
 
-        for lo in range(0, self.shape[0], self.span):
-            hi = min(self.shape[0], lo + self.span)
-            used = col[lo:hi]
-            if used.max() < 0:
-                continue
-            _, keep, addr = self._page_view(lo, hi)
-            f(
-                *map(ctypes.c_int64, (hi - lo, self.shape[1])),
-                *_arguments(f, (addr, used, axes, out[lo:])),
-            )
-            del keep
-        return out
+    def pages(self, rows):
+        return _by_page(rows, self.span)
 
-    def leaf_signal(self, labels, weights, K):
-        assert self.lengths is not None and len(labels) == len(weights) == self.shape[0]
-        assert labels.min() >= 0 and labels.max() < K
-        n, g = self.shape
-        weights = np.ascontiguousarray(weights, np.float64)
-        out = np.zeros((K, g))
-        f = self.lib.iso_leaf_signal
-
-        # Preserve the block boundaries of the backed sparse reference path.
-        for lo in range(0, n, 32768):
-            hi = min(n, lo + 32768)
-            lab = labels[lo:hi]
-            rows = np.argsort(lab, kind="stable").astype(np.int64, copy=False)
-            starts = np.r_[0, np.cumsum(np.bincount(lab, minlength=K), dtype=np.int64)]
-            low, keep, addr = self._page_view(lo, hi)
-            f(
-                *map(ctypes.c_int64, (g, K, self.span, lo, low)),
-                *_arguments(f, (addr, starts, rows, weights, out)),
-            )
-            del keep
-        return out
-
-    def fragments(self, lo, hi):
-        for k in range(lo // self.span, (hi - 1) // self.span + 1):
-            first = k * self.span
-            p, c, x = self._read(k)
-            a = max(lo, first)
-            b = min(hi, first + len(p) - 1)
-            yield (
-                slice(a - lo, b - lo),
-                a - first,
-                SimpleNamespace(shape=(len(p) - 1, self.shape[1]), indptr=p, indices=c, data=x),
-            )
+    def page(self, i):
+        p, c, v = self._read(i)
+        return p, c, v if v.dtype in (np.uint8, np.uint16, np.float32, np.float64) else np.ascontiguousarray(v, np.float64)
 
     def groups(self, donor, strata, K, D, size):
         """Pack uint32 counts C and exact 64-bit moment reductions (supporting strata == -1 dropped rows)."""
@@ -790,60 +744,11 @@ class _RowWindowView(RowWindows):
         sel = self._idx if selected is None else self._idx[np.asarray(selected, dtype=np.int64)]
         return self._parent.project(m, sel)
 
-    def wave(self, columns, axes):
-        fc = np.full(self._parent.shape[0], -1, dtype=np.int32)
-        fc[self._idx] = columns
-        return self._parent.wave(fc, axes)[self._idx]
+    def pages(self, rows):
+        return _by_page(self._idx[rows], self.span)
 
-    def leaf_signal(self, labels, weights, K):
-        N0 = self._parent.shape[0]
-        fl = np.zeros(N0, dtype=np.int64); fl[self._idx] = labels
-        fw = np.zeros(N0, dtype=np.float64); fw[self._idx] = weights
-        return self._parent.leaf_signal(fl, fw, K)
-
-    def fragments(self, lo, hi):
-        sub = self._idx[lo:hi]
-        pos = 0
-        span = self._parent.span
-        while pos < len(sub):
-            page = int(sub[pos] // span)
-            first = page * span
-            end_p = first + span
-            q = pos + 1
-            while q < len(sub) and sub[q] < end_p:
-                q += 1
-            p, c, x = self._parent._read(page)
-            rel = sub[pos:q] - first
-            if len(rel) == 1 or (int(rel[-1] - rel[0] + 1) == len(rel)):
-                yield (
-                    slice(pos, q),
-                    int(rel[0]),
-                    SimpleNamespace(shape=(len(p) - 1, self.shape[1]), indptr=p, indices=c, data=x),
-                )
-            elif bool(np.all(p[rel[:-1] + 1] == p[rel[1:]])):
-                # Only empty rows skipped on this page -> zero-copy indptr view!
-                sub_p = np.empty(len(rel) + 1, dtype=np.int64)
-                sub_p[:-1] = p[rel]
-                sub_p[-1] = p[rel[-1] + 1]
-                yield (
-                    slice(pos, q),
-                    0,
-                    SimpleNamespace(shape=(len(rel), self.shape[1]), indptr=sub_p, indices=c, data=x),
-                )
-            else:
-                a, b = int(p[rel[0]]), int(p[rel[-1] + 1])
-                y_full = sp.csr_matrix(
-                    (x[a:b], c[a:b], p[rel[0] : rel[-1] + 2] - a),
-                    shape=(int(rel[-1] - rel[0] + 1), self.shape[1]),
-                )
-                y_sub = y_full[rel - rel[0]]
-                yield (
-                    slice(pos, q),
-                    0,
-                    SimpleNamespace(shape=y_sub.shape, indptr=y_sub.indptr, indices=y_sub.indices, data=y_sub.data),
-                )
-            pos = q
-
+    def page(self, i):
+        return self._parent.page(i)
 
     def groups(self, donor, strata, K, D, size):
         N0 = self._parent.shape[0]
@@ -916,3 +821,71 @@ def row_windows(Y, chunk_size, native=True):
         # A nonstandard sparse codec, unallocated/corrupt layout, changed dtype, or no local spill space:
         # the ordinary AnnData iterator remains the source of truth.
         return Y
+
+
+# ---------------------------------------------------------------------------
+# Chosen rows of any matrix, page by page. near(rows): a matrix that can be gone through many times, and the numbers of the rows in it. pages(rows): where rows of a page stand in `rows`, their
+# numbers in the page, and the page. page(i): row pointers, columns and values.
+# ---------------------------------------------------------------------------
+def _by_page(rows, span):
+    order = np.argsort(rows, kind="stable")
+    there = np.asarray(rows, dtype=np.int64)[order]
+    page = there // span
+    return [(order[a:b], there[a:b] - page[a] * span, int(page[a])) for a, b in zip(*_runs(page))]
+
+
+def _runs(x):
+    cut = np.flatnonzero(np.diff(x)) + 1
+    return np.r_[0, cut][: len(x)], np.r_[cut, len(x)][: max(len(x), 0)]
+
+
+class Memory:
+    """A matrix in memory: one page."""
+
+    def __init__(self, Y):
+        Y = Y if sp.issparse(Y) and Y.format == "csr" else sp.csr_matrix(Y)
+        x = Y.data if Y.data.dtype in (np.float32, np.float64) else Y.data.astype(np.float32)
+        self.shape, self._page = Y.shape, (np.ascontiguousarray(Y.indptr, dtype=np.int64), np.ascontiguousarray(Y.indices), np.ascontiguousarray(x))
+
+    def near(self, rows):
+        return self, rows
+
+    def pages(self, rows):  # in the order in which they lie in memory
+        rows, n = np.asarray(rows, dtype=np.int64), self.shape[0]
+        if 16 * len(rows) < n:
+            order = np.argsort(rows)
+            return [(order, rows[order], 0)]
+        place = np.full(n, -1, dtype=np.int64)  # many of the rows: faster than sorting
+        place[rows] = np.arange(len(rows))
+        there = np.flatnonzero(place >= 0)
+        return [(place[there], there, 0)]
+
+    def page(self, i):
+        return self._page
+
+
+class Pieces:
+    """A matrix that can only be read from its file piece by piece."""
+
+    def __init__(self, Y, size):
+        self.Y, self.size, self.shape = Y, size, Y.shape
+
+    def near(self, rows):
+        there = np.sort(rows)
+        got = [sp.csr_matrix(self._read(i))[r] for _, r, i in self.pages(there)]
+        return Memory(sp.vstack(got, format="csr")), np.searchsorted(there, rows)
+
+    def pages(self, rows):
+        return _by_page(rows, self.size)
+
+    def _read(self, i):
+        return read_rows(self.Y, i * self.size, min((i + 1) * self.size, self.shape[0]))
+
+    def page(self, i):
+        return Memory(self._read(i)).page(0)
+
+
+def row_store(Y, chunk_size):
+    if sp.issparse(Y) or isinstance(Y, np.ndarray):
+        return Memory(Y)
+    return Y if isinstance(Y, RowWindows) else Pieces(Y, chunk_size)

@@ -41,9 +41,9 @@ class OptionalBuildExt(build_ext):
                 ext.extra_link_args = []
             else:
                 args = ["-O3", "-std=c++17", "-fPIC"]
-                for fl in ("-fno-math-errno", "-ffp-contract=off"):
-                    if self._supports_flag(self.compiler, fl):
-                        args.append(fl)
+                for flag in ("-fno-math-errno", "-fno-trapping-math", "-ffp-contract=off", "-Wno-psabi"):  # none changes a value; the first two let loops with a bound vectorise
+                    if self._supports_flag(self.compiler, flag):
+                        args.append(flag)
                 links = []
                 if sys.platform != "darwin" and self._supports_flag(self.compiler, "-fopenmp"):
                     args.append("-fopenmp")

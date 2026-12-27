@@ -3,7 +3,7 @@ import numpy as np
 import pytest
 import scipy.sparse as sp
 
-from isocline import api, _backends as be
+from isocline import _backends as be, _scale as api
 
 
 @pytest.mark.parametrize('dtype', [np.float32, np.float64])

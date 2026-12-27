@@ -42,7 +42,7 @@ def test_de_cohort_donor_metadata_ignores_absent_donors_and_levels():
         warnings.simplefilter("always")
         res = isocline.de(adata, "donor", "~ cond", "cond", donor_metadata=cohort_meta, block="batch", basis=None)
     assert not [w for w in caught if "rank-deficient" in str(w.message)]
-    assert res.diagnostics["n_donors"] == 6 and np.isfinite(res.diagnostics["d0_global"])
+    assert res.diagnostics["n_donors"] == 6
     np.testing.assert_allclose(res.table["log2fc"].to_numpy(), ref.table["log2fc"].to_numpy(), rtol=1e-10, atol=1e-10)
     np.testing.assert_allclose(res.table["pval"].to_numpy(), ref.table["pval"].to_numpy(), rtol=1e-10, atol=1e-10)
 

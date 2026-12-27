@@ -12,6 +12,7 @@ Isocline models single-cell cohorts as donor-replicated expression fields over a
 
 ## Key Capabilities
 
+- **Unified one-model convex log-normal-Poisson core & 8-lane SIMD engine (v1.0.0):** Replaces the multi-stage heuristic pipeline (`9/11` legacy constant cliffs retired) with one exact empirical-Bayes convex log-normal-Poisson likelihood, exact likelihood-ratio sparse-arm zero-point initialized by Venter's zero-constant shortest-interval mode, LAD Fano-intercept copy-number estimation with free-intercept zero-clamp-free spread testing, and an 8-lane SIMD C++/OpenMP engine running `1.35x–7.42x` faster than `v0.11.0` across in-memory and backed benchmarks (with lower RAM on 1M-cell, 300k 250-donor, backed 1.1M, and `mixed_6w` workloads; `mixed_6w` wall time is `3.74s -> 4.94s` at `-108 MB` lower RAM).
 - **Multi-core C++/OpenMP in-memory engine (v0.11.0):** Accelerates empirical-Bayes moderation (`smyth_phipson_eb`, 5.2x–12.2x), Stage-B mode refinement and jackknife (5.9x–13.3x), kurtosis/effective-gene estimation (4.9x–6.2x), companion dispersion tests (2.3x–9.2x), and joint stratum CR2 inference (1.73x–2.23x) via 13 portable OpenMP C++ kernels, speeding up Kong IBD 1.51x (24.48 to 16.21 s), 200k x 20k x 40-donor `strata_key` 1.96x (17.15 to 8.74 s), 1.0M x 25k x 120-donor `auto` 1.27x (71.08 to 56.01 s), and 300k x 25k x 250-donor (`K=35`) 1.39x (292.25 to 210.28 s) with zero changed calls across all cohorts.
 - **Backed HDF5 streaming & lazy exact QDA tournaments (v0.10.0):** Streams backed gzip CSR and CSC `.h5ad` cohorts once through typed paged sparse row windows (`RowWindows`) with zero-copy empty-row views, 64-bit moment accumulators, and an exact branch-and-bound nearest-leaf QDA tournament, delivering 17.1x speedup and 6.7x lower peak RAM on 1.1M x 20k gzip CSR (746.2 to 43.6 s; 8,106 to 1,203 MiB) and 193.7x speedup on 50k x 10k gzip CSC (1,330.4 to 6.9 s) with 100% bit-exact output parity and zero in-memory RAM overhead.
 - **Exact multi-group reference-level invariance (v0.10.0):** Projects effective-donor support orthogonal to the nuisance subspace at the observation level with per-side block aggregation, eliminating reference-level drift in 3+ group contrasts (Pancreas 4-age auto 0.3044 to 0.0000; 3/4-group bulk 0.32 to 0.0000) while preserving full power on partially paired repeated-measures designs.
@@ -54,7 +55,55 @@ Pass `strata_key="cell_type"` for pre-annotated cell types, or `block="patient_i
 
 ---
 
-## Benchmark Summary (v0.10.0 vs v0.11.0)
+## Benchmark Summary (v0.11.0 vs v1.0.0)
+
+Isocline v1.0.0 replaces the multi-stage heuristic pipeline with one unified convex log-normal-Poisson empirical-Bayes core (`9/11` legacy constant cliffs retired) powered by an 8-lane SIMD C++/OpenMP engine, exact likelihood-ratio sparse-arm zero-point estimation, and LAD Fano-intercept amplification with free-intercept background-offset spread testing. All values below are from matched same-host 16-vCPU CPU-vs-CPU runs (`v0.11.0` vs `v1.0.0`, fresh subprocesses; `n = 1` on backed 1.1M/100k/50k, `n = 2` on backed 350k, `n = 3` alternating on in-memory megascale and Kong auto, `n = 5` alternating on Airway, paired-block, and mixed-model bulk).
+
+### v1.0.0 Speed, Scaling, Accuracy & Null Calibration (Same-Host v0.11.0 vs v1.0.0)
+
+| Benchmark | v0.11.0 | v1.0.0 |
+|---|---:|---:|
+| In-memory CSR 1.0M x 25k x 120d (`auto`, K=14) wall (s) | 56.47 | 20.52 |
+| In-memory CSR 1.0M x 25k x 120d (`auto`, K=14) peak RSS (MiB) | 6857.9 | 6578.2 |
+| In-memory CSR 300k x 25k x 250d (`strata_key`, K=35) wall (s) | 213.03 | 62.71 |
+| In-memory CSR 300k x 25k x 250d (`strata_key`, K=35) peak RSS (MiB) | 4624.1 | 4315.0 |
+| In-memory CSR 300k x 25k x 250d (`auto`, K=35) wall (s) | 203.77 | 72.26 |
+| In-memory CSR 200k x 20k x 40d (`strata_key` / `auto`, K=10) wall (s) | 8.79 / 11.73 | 3.95 / 6.42 |
+| In-memory CSR 45k x 20k (8 states) wall (s) | 14.12 | 4.42 |
+| Kong IBD `auto` wall (s) | 16.20 | 9.01 |
+| Airway paired bulk (`block=cell`) wall (s) | 5.61 | 0.76 |
+| Paired block 40d x 15k bulk wall (s) | 2.49 | 1.12 |
+| Mixed-model 6w x 15k bulk wall (s) / peak RSS (MB) | 3.74 / 420.2 | 4.94 / 312.5 |
+| Backed gzip CSR 1.1M x 20k clean wall (s) / peak RSS (MiB) | 35.03 / 1024.1 | 25.98 / 871.5 |
+| Backed gzip CSR 350k x 16k wall (s) / peak RSS (MiB) | 17.64 / 860.4 | 9.92 / 816.8 |
+| Backed gzip CSC 50k x 10k wall (s) | 5.59 | 3.62 |
+| TMS aging muscle AUCC@500 vs edgeR-QLF / discoveries | 0.2032 / 408 | 0.5451 / 1135 |
+| TMS 3-age multi-group discoveries (q=2) | 137 | 715 |
+| Airway paired bulk (`block=cell` / `~ cell + dex`) discoveries | 3210 / 3319 | 4482 / 4482 |
+| Airway unblocked bulk discoveries | 1141 | 1873 |
+| Schurch 12v12 AUROC / AUCC@500 | 0.9183 / 0.8381 | 0.9275 / 0.8405 |
+| Schurch 12v12 TPR at 5% FDR / FDP | 0.7301 / 0.0188 | 0.7805 / 0.0289 |
+| Real Schurch 1v6 / 2v2 small-arm confirmed TPs (10 splits, mean) | 19.6 / 820.9 | 926.9 / 1206.2 |
+| Muscat raw TPR / union TPR / DB union TPR (0.0000 FDP) | 0.6167 / 0.6633 / 0.4655 | 0.6333 / 0.7000 / 0.5517 |
+| Muscat binary 0/1 AUPRC / TPR at 0.0000 FDP | 0.8941 / 0.5033 | 0.9032 / 0.5267 |
+| Rare 1%-niche 4x / 2.8x TPR | 0.8944 / 0.6333 | 0.9778 / 0.7222 |
+| Kang 1-pair partially paired (`auto` / `strata_key` / `none`) calls | 620 / 1156 / 589 | 1638 / 1400 / 1218 |
+| Kong 5x depth binary 0/1 (`auto` / `strata_key` / `none` / `lfsr` FP) | 18 / 676 / 2070 / 911 | 0 / 0 / 0 / 0 |
+| Kong missing-stromal 5x 20-seed null (mean / worst FP) | 43.20 / 576 | 27.25 / 241 |
+| Pancreas 4v4 12-split blocked null (mean / worst FP) | 13.50 / 22 | 30.67 / 114 |
+| Unseen 21 Pancreas 2v6 blocked null (median / worst / lfsr FP) | 0.0 / 37 / 0 | 0.0 / 111 / 54 |
+| Pancreas 28 2v6 null (mean / worst FP) | 2.71 / 39 | 15.00 / 191 |
+| Schurch WT5 6v6 null worst FP / Kong 10-perm mean FP / TMS 5-perm mean FP | 0 / 7.9 / 3.0 | 16 / 22.9 / 186.8 |
+| Extreme one-sided DE asymmetry 40% / 45% FDP | 0.0315 / 0.0354 | 0.0373 / 0.0557 |
+| Kong / Wilk / Haber AUCC@500 vs edgeR-QLF | 0.2393 / 0.3974 / 0.6190 | 0.1419 / 0.2698 / 0.5059 |
+| Blocked Pancreas seed-3 `strata_key` total FP (28 splits) | 140 | 91 |
+| Pancreas 4-age reference-level max dpval (`auto` / `strata_key`) | 0.000000 / 0.000446 | 0.000000 / 0.000000 |
+| Heavy-tailed t3 1v6 / outlier D=6 / outlier D=12 FWER runs | 2 / 0 / 5 | 0 / 0 / 0 |
+| Asymmetric PCR spread null / twin FP (1.0 vs 2.64x) | 1182 / 1066 | 0 / 2 |
+| 1.0M-cell planted-DE untouched dispersion FP / 120d unequal-cell gamma FP | 0 / 0 | 0 / 0 |
+| Sparse-arm null 20x1500 total FP (of 30,000 tests) | 0 | 0 |
+
+### Prior Release Summary (v0.10.0 vs v0.11.0)
 
 Isocline v0.11.0 ports empirical-Bayes moderation (`smyth_phipson_eb`), Stage-B mode refinement and jackknife, residual kurtosis and effective gene count (`signal_free_kurtosis_and_geff`), adaptive shrinkage SQUAREM, zero-copy `Da > 32` star gauge sums, and row-major joint stratum CR2 inference to 13 portable OpenMP C++ kernels, and synchronizes direct HDF5 chunk reads under `h5py._objects.phil`. Every row below was measured side-by-side in fresh isolated OS subprocesses on identical 16-vCPU hosts against live v0.10.0 (`n = 3` to `5` alternating runs for in-memory timing and `VmHWM` peak RSS; `n = 1` paired runs for the four backed HDF5 streaming rows, `n = 2` on 350k).
 
@@ -296,10 +345,11 @@ All v0.7.0 numbers below were measured from one compiled release wheel against l
 - **Single-gene & shallow-donor edge nulls:** Across 17 Wilk+Kong perms, 1 borderline gene crosses 0.05 (ENSG00000262372, padj 0.0465); Kong 15k 5x calls CYBA symmetrically; the 3 main non-zero pancreas 2v6 splits pair one 2,133-cell donor with a 51–135-cell donor (1–3 cells in a stratum).
 - **Missing stromal & small-cohort tails:** On Kong 5x depth with stromal cells deleted from controls (20 original seeds), mean FP is 43.20 (worst 576) in v0.9.1 vs 43.15 (worst 575) in v0.9.0; on Wilk 3v3 healthy splits, one subgroup split calls 103 genes while 9/10 sit at 0 to 2.
 - **Diffuse & opposed-sign clouds:** Across 20 diffuse-vs-tight seeds false calls drop 4.2x (7.20 to 1.70), and D=48 opposed-sign errors drop 4.6x at 3.0 SD (101 to 22); however, 3.0 SD arm-exclusive diffuse clouds rise (3.25 to 10.50), D=12 opposed-sign rises (8 to 13), and 2.0 SD remains open.
+- **Honest v1.0.0 tradeoffs & `basis="auto"` scope:** `basis="auto"` discovers discrete expression-gap states directly from the raw count matrix; pass `basis="X_pca"` (or another continuous embedding) when resolving gapless opposing continuous trajectories or condition-shifted rare populations without shared non-DE markers. Venter's shortest-interval mode initializer keeps extreme one-sided DE asymmetry calibrated through 45% (`3.73%` FDP at 40%, `5.57%` FDP at 45%; unsupervised centering remains unidentifiable past 50%). Under `t_3` heavy-tailed log-dose covariates at small sample sizes (`D = 6`), `2/15` runs show false calls (`0/15` on outlier covariates, `0/30` on `t_3 1v6`, and `3/15` vs `6/15` at `D = 12`). Honest tradeoffs versus `v0.11.0` on `Pancreas Unseen 21` (median `0.0`, worst `37 -> 111`), `Pancreas 4v4` (`13.50 -> 30.67`), `TMS` 5-perm (`3.0 -> 186.8`), `Kong` 10-perm (`7.9 -> 22.9`), `Schurch WT5` (`0 -> 16`), `mixed_6w` wall time (`3.74s -> 4.94s` at `-108 MB` RAM), and `AUCC@500` ranking against `edgeR-QLF` on `Kong`/`Wilk`/`Haber` are documented in the release benchmark report.
 - **Backed streaming temp spill & continuous-covariate leverage tradeoffs (v0.10.0):** `RowWindows` writes a temporary unlinked spill file in `$TMPDIR` (~3 B/nnz for UMI counts; checked up front for >= 2x free disk headroom before spooling, falling back cleanly if space is tight). Because the reference-level-invariant effective-donor factor projects `u = (I - P_X0) x1` without restricting to two unique levels, strongly skewed or single-outlier continuous covariates (e.g., 6-sample log-dose or single-outlier leverage designs) also engage mild Kish damping (`s_arm_inv > 1`), reducing heavy-tailed null false alarms alongside moderate-signal recall; on unbalanced single-pair partially paired cohorts (`1 pair + 1 stim + 6 ctrl`), mild unequal-arm leverage slightly trims borderline calls (Kang 1-pair 706 to 620) while preserving full power on balanced partially paired random-intercept designs.
 - **Runtime & memory tradeoffs:** v0.9.0 resolves the v0.8.0 `strata_key=` memory overhead via streaming state accumulation (3,009.7 to 916.9 MB on 200d x 20ct x 10k) and accelerates million-cell `log1p`/`normalize_total` UMI recovery 57.2x–75.6x via C++ (`umi_rows_c`); on 1M x 20k 30-nnz/cell binary inputs, streaming cuts peak RSS by 195.5 MB (796.7 to 601.2 MB) with a 0.42 s wall tradeoff (1.06 to 1.48 s).
 - **Large-atlas scaling notes:** In the batched run, v0.6.1 hit the 1,200 s cap on 500k D=200 K=40 while v0.7.0 took 65.6 s; the 122.3 to 95.7 s pair is a dedicated same-container run (10,043 to 10,047 MB), and smaller-state 1M/2M fixtures sit within 2-run range (bench JSON records spread 0.0 for n < 3 runs).
-- **Open constants & geometry scope:** Legacy Ashman D gates are retired; 11 empirical constants and blocking thresholds (adding the input-sensitive `(nu + 2) / nu` small-df Stage-B VIF factor in v0.9.1; `math_core.py:1643` verified flat on 0.5x/2x sweep) remain honestly tracked. Non-convex manifolds and steep step densities can still split; above 32 donors pairwise Hodge uses an O(D * G) star graph; random-intercept blocking assumes exchangeable correlation.
+- **Open constants & geometry scope:** Isocline v1.0.0 retires `9/11` legacy empirical constants and all multi-stage heuristic gates; only `2` open empirical items remain (`state_geometry.py` gap-search grid constants and `evidence.py` variance-prior kernel width `WIDTH`), both documented in the release constant-cliff audit.
 
 ---
 

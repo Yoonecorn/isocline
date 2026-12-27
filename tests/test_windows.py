@@ -89,48 +89,6 @@ def test_duplicate_entry_retains_promoted_precision(tmp_path, layout):
         np.testing.assert_array_equal(z.toarray(), np.diag([200, 4, 5]))
 
 
-@pytest.mark.parametrize("g", [223, 65803])
-def test_exact_vote_matches_every_edge(g):
-    from isocline import _tournament
-
-    if _backends._load_cpp_lib() is None:
-        pytest.skip("requires the native backend")
-    # The ordering is deliberately nontransitive. All comparisons matter until
-    # the winner is certified, including ties and distance penalties.
-    rng = np.random.default_rng(421)
-    n, k = 73, 6
-    pairs = list(combinations(range(k), 2))
-    a, b = np.asarray(pairs, np.int32).T
-    m = len(a)
-    matrix = sp.random(n, g, density=77 / g, random_state=rng, format="csr", dtype=np.float64)
-    matrix.data = np.ceil(matrix.data * 4).astype("u1")
-    length = np.asarray(matrix.sum(1)).ravel().astype(float)
-    coeff = rng.standard_normal((g, m)) ** 2
-    shot = (matrix @ coeff) / length[:, None] ** 2
-    full = np.max(shot, axis=1) * 3
-    dist = rng.uniform(0, 5, (n, k))
-    p = rng.standard_normal((n, m))
-    p[0] = 0
-    coefs = np.r_[-np.ones((1, m)), np.ones((1, m)), np.ones((4, m))]
-    active = np.ones(k, np.int8)
-    scores = np.zeros((n, k))
-    for t, (i, j) in enumerate(pairs):
-
-        def ll(index, mean, t=t):
-            d = (p[:, t] - mean) ** 2
-            r = np.maximum(dist[:, index] - d, 0)
-            return -0.5 * (d / (1 + shot[:, t]) + r / (1 + full - shot[:, t]))
-
-        vote = (np.sign(ll(j, 1) - ll(i, -1)) + 1) / 2
-        scores[:, i] += 1 - vote
-        scores[:, j] += vote
-    expected = np.argmax(scores - 1e-12 * dist, axis=1)
-    stars = _tournament.reserve(k, g)
-    _tournament.pack(stars, 0, pairs, coeff)
-    got, _ = _tournament.reduce(stars, matrix, 0, length, p, full, dist, a, b, coefs, active, 1)
-    np.testing.assert_array_equal(expected, got)
-
-
 @pytest.mark.parametrize("size", [997, 66_183])
 @pytest.mark.parametrize("dtype", ["float32", "float64", "int64"])
 def test_mixed_width_pages_retain_values(tmp_path, monkeypatch, size, dtype):
@@ -178,38 +136,16 @@ def test_invalid_counts_cannot_pass_the_integral_path(tmp_path, bad):
             )
 
 
-def test_order_preserves_close_ties_extremes_and_signed_zero():
-    import ctypes as ct
-
-    lib = _backends._load_cpp_lib()
-    if lib is None:
-        pytest.skip("requires native backend")
-    f = lib.radix_argsort_f64_c
-    y = np.random.default_rng(54).standard_normal(10001)
-    y[1::5] = np.nextafter(1.0, np.inf)
-    y[::3] = 1.0
-    y[::7] = -0.0
-    y[::11] = 0.0
-    for x in (y, y.round(), np.r_[1e308, y, -1e308], np.r_[1e250, y]):
-        order = np.empty(len(x), np.int64)
-        f(
-            len(x),
-            x.ctypes.data_as(ct.POINTER(ct.c_double)),
-            order.ctypes.data_as(ct.POINTER(ct.c_int64)),
-        )
-        np.testing.assert_array_equal(order, np.argsort(x, kind="stable"))
-
-
 @pytest.mark.parametrize("step", [1, 3])
 def test_storage_certificate_does_not_block_inversion(tmp_path, step):
-    from isocline import _windows, api
+    from isocline import _scale, _windows
 
     x = np.tile(np.arange(1, 9, dtype=np.float32), (64, 1))
     with _backed(tmp_path / "unit.h5ad", sp.csr_matrix(step * x), "gzip") as source:
         view = _windows.row_windows(source, 7)
         if not isinstance(view, _windows.RowWindows):
             pytest.skip("requires chunk-addressable sparse storage and native library")
-        restored, changed = api._maybe_recover_log1p_umi_counts(view)
+        restored, changed = _scale._maybe_recover_log1p_umi_counts(view)
         assert changed == (step != 1)
         assert not (changed and view.unit_steps)
         np.testing.assert_array_equal(restored[:].toarray(), x)
@@ -221,7 +157,6 @@ def test_public_results_match_the_original_row_iterator(tmp_path, monkeypatch, l
     import pandas as pd
 
     import isocline
-    from isocline import _windows
 
     ad = pytest.importorskip("anndata")
     rng = np.random.default_rng(99)
@@ -255,10 +190,10 @@ def test_public_results_match_the_original_row_iterator(tmp_path, monkeypatch, l
     try:
         result = fit()
         with monkeypatch.context() as m:
-            m.setattr(_windows, "row_windows", lambda x, *args, **kw: x)
+            m.setattr(isocline.api, "row_windows", lambda x, *args, **kw: x)
             ordinary = fit()
         pd.testing.assert_frame_equal(result.table, ordinary.table, check_exact=True)
-        for name in ("stratum_log2fc", "stratum_pval", "_stratum_se", "_stratum_df", "_strata"):
+        for name in ("stratum_log2fc", "stratum_log2fc_shrunk", "stratum_pval", "stratum_lfsr", "_strata"):
             a = getattr(result, name)
             b = getattr(ordinary, name)
             np.testing.assert_array_equal(a, b)
@@ -402,13 +337,9 @@ def test_v0100_empty_middle_page_preserves_all_integral_and_high_counts(tmp_path
             rw.close()
 
 
-def test_v0100_unsorted_int32_csr_row_windows_active_and_tournament_k2_int32(tmp_path):
-    """P1-5: Unsorted int32 backed CSR stays on RowWindows, and _tournament skips K=2 & chunk-slices int32 CSR."""
-    from isocline import _tournament as tour
+def test_unsorted_whole_numbers_on_disk_are_read_in_windows(tmp_path):
     if not hasattr(bk._load_cpp_lib(), "iso_window_project"):
         pytest.skip("requires native sparse row windows")
-    assert tour.reserve(2, 100) is None  # K <= 2 must skip tournament
-    assert tour.reserve(4, 100) is not None
     rng = np.random.default_rng(789)
     n, g = 160, 40
     X = sp.csr_matrix(rng.poisson(1.0, (n, g)).astype(np.int32))

@@ -667,41 +667,6 @@ def build_pure_graph_manifold(Z: np.ndarray, donor_idx: np.ndarray, D: int, X: n
     }
 
 
-def classify_identifiable_strata(L_kd: np.ndarray, X: np.ndarray):
-    """Identify micro-strata with full-rank donor design support vs DA-only strata (rank-only, so user-supplied discrete strata with a single donor in one arm are retained)."""
-    K = L_kd.shape[0]
-    p = X.shape[1]
-    valid_strata = np.zeros(K, dtype=bool)
-    da_only_strata = np.zeros(K, dtype=bool)
-    for k in range(K):
-        present = L_kd[k] > 0
-        n_pres = int(np.sum(present))
-        if n_pres == 0:
-            continue
-        from .math_core import _colnorm_matrix_rank
-        if n_pres <= p or _colnorm_matrix_rank(X[present]) < p:
-            da_only_strata[k] = True
-        else:
-            valid_strata[k] = True
-    return valid_strata, da_only_strata
-
-
-def combine_weighted_simes(p_mg: np.ndarray, weights: np.ndarray | None = None) -> np.ndarray:
-    """Exact PRDS-guaranteed Weighted Simes combination across M tests."""
-    M, G = p_mg.shape
-    if M == 1:
-        return np.clip(p_mg[0].copy(), 0.0, 1.0)
-    if weights is None:
-        w = np.full(M, 1.0 / M, dtype=np.float64)
-    else:
-        w = np.asarray(weights, dtype=np.float64)
-        w = w / np.maximum(w.sum(), 1e-12)
-    order = np.argsort(p_mg, axis=0)
-    p_srt = np.take_along_axis(p_mg, order, axis=0)
-    w_cum = np.cumsum(w[order], axis=0)
-    return np.clip(np.min(p_srt / np.maximum(w_cum, 1e-12), axis=0), 0.0, 1.0)
-
-
 def diffuse_stratum_fields(
     stratum_vals: np.ndarray,
     valid_strata: np.ndarray | None,
@@ -740,9 +705,6 @@ def diffuse_stratum_fields(
     if not np.all(valid_b):
         out[~valid_b] = np.nan
     return out
-
-
-_diffuse_stratum_fields = diffuse_stratum_fields
 
 
 def interpolate_cell_isoclines(
