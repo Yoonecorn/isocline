@@ -149,7 +149,15 @@ class _Squares:
         self.held = None
         self._ensure_index()
         self.first, n = k, min(max(1, self.LIMIT // max(D * G, 1)), K - k)
-        out, side = np.zeros((n, D, G)), np.zeros((n, D, G))
+        if n == 1:
+            buf = getattr(self, "_reuse_buf", None)
+            if buf is None or buf[0].shape != (1, D, G):
+                buf = (np.empty((1, D, G), dtype=np.float64), np.empty((1, D, G), dtype=np.float64))
+                self._reuse_buf = buf
+            out, side = buf[0], buf[1]
+            out.fill(0.0); side.fill(0.0)
+        else:
+            out, side = np.zeros((n, D, G)), np.zeros((n, D, G))
         use = np.ones((n, D), dtype=bool)
         if self._st_ptr is not None:
             p0, p1 = int(self._st_ptr[k]), int(self._st_ptr[k + n])
@@ -284,15 +292,19 @@ def compute_strata_sufficient_stats(Y, donor_idx, stratum_idx, K, D, backend="au
 
     C: counts (K x D x G); L, S2, S3, S4: sums of cell size and its powers; count, full: cells, and cells with a count; ell: size of every cell;
     frac_non_int: share of stored values that are not whole; squares(k): sums of squared counts, and of counts times cell size, of state k."""
+    return _statistics(Y, donor_idx, stratum_idx, K, D, backend, chunk_size, None)
+
+
+def _statistics(Y, donor_idx, stratum_idx, K, D, backend, chunk_size, auto):
     N, G = Y.shape
     donor_idx, stratum_idx = np.asarray(donor_idx), np.asarray(stratum_idx)
     from ._windows import RowWindows
 
-    if backend != "numpy" and isinstance(Y, RowWindows) and not hasattr(Y, "_parent") and np.dtype(np.intp).itemsize == 8:
+    if backend != "numpy" and isinstance(Y, RowWindows) and np.dtype(np.intp).itemsize == 8:
         reduced = Y.moments_for_test(donor_idx, stratum_idx, K, D, chunk_size)
         if reduced is not None:
             return reduced
-    grouped = ordered(Y, donor_idx, stratum_idx, K, D, chunk_size, backend)
+    grouped = ordered(Y, donor_idx, stratum_idx, K, D, chunk_size, backend, auto)
     if grouped is not None:
         return grouped
     packed = Y.groups(donor_idx, stratum_idx, K, D, chunk_size) if isinstance(Y, RowWindows) and backend != "numpy" and np.dtype(np.intp).itemsize == 8 else None
@@ -343,25 +355,29 @@ class OrderedCells(_Squares):
     def __init__(self,Y,sample,state,K,D,lib):
         self.n,self.G=Y.shape;self.K,self.D=K,D
         self.group,self.gather,self.moment=kernels(lib)
-        self.indices=np.require(Y.indices,dtype=Y.indices.dtype,requirements='CA')
-        self.values=np.require(Y.data,dtype=Y.data.dtype,requirements='CA')
-        self.indptr=np.require(Y.indptr,dtype=np.int64,requirements='CA')
+        self.indices=np.require(Y.indices,dtype=Y.indices.dtype,requirements=['C', 'A'])
+        self.values=np.require(Y.data,dtype=Y.data.dtype,requirements=['C', 'A'])
+        self.indptr=np.require(Y.indptr,dtype=np.int64,requirements=['C', 'A'])
         self.arrays=_ptr_typed(self.indptr),ct.c_void_p(self.indices.ctypes.data),self.indices.itemsize,ct.c_void_p(self.values.ctypes.data),self.values.itemsize
-        self.d=np.require(sample,dtype=np.int64,requirements='CA');self.state=state
+        self.d=np.require(sample,dtype=np.int64,requirements=['C', 'A']);self.state=state
         self.initial=np.array(state,dtype=np.int64,order='C',copy=True)
         self.index=np.empty(K*D+1,np.int64);self.rows=np.empty(self.n,np.int64)
         self.ell=np.empty(self.n);self.cache=None;self.which=None
 
     def arrange(self,state):
-        s=np.require(state,dtype=np.int64,requirements='CA')
+        s=np.require(state,dtype=np.int64,requirements=['C', 'A'])
         if self.group(self.n,self.K,self.D,*map(address,(self.d,s,self.index,self.rows))):
             raise ValueError('Cell state or donor outside the count matrix.')
 
-    def collect(self,Y,chunk,backend):
+    def collect(self,Y,chunk,backend,project=None):
         self.arrange(self.initial)
         K,D,G=self.K,self.D,self.G
-        C=np.empty((K,D,G),np.uint32);L,S2,S3=(np.empty((K,D))for _ in range(3));count=np.empty((K,D),np.int64)
-        ok=self.gather(self.n,G,K,D,chunk,*self.arrays,*map(address,(self.index,self.rows,self.ell,C,L,S2,S3,count)))
+        C = _StatePlanes(self, project) if project is not None else np.empty((K, D, G), np.uint32)
+        L, S2, S3 = (np.empty((K, D)) for _ in range(3))
+        count = np.empty((K, D), np.int64)
+        target = None if project is not None else address(C)
+        ok = self.gather(self.n, G, K, D, chunk, *self.arrays, address(self.index), address(self.rows),
+                         address(self.ell), target, *map(address, (L, S2, S3, count)))
         if ok<0:raise RuntimeError('Unknown count buffer type.')
         if not ok:return None
         st=_sums(Y,self.d,self.state,C,L,S2,S3,count,self.ell,0.,chunk,backend)
@@ -386,7 +402,57 @@ class OrderedCells(_Squares):
         return self.cache
 
 
-def ordered(Y,sample,state,K,D,chunk,backend):
+class _StatePlanes:
+    """One state of the integer count tensor, rebuilt from its contributing cells."""
+    def __init__(self, cells, lib):
+        self.cells, self.lib = cells, lib
+        self.shape = cells.K, cells.D, cells.G
+        self.plane = self.which = None
+
+    def __getitem__(self, k):
+        K, D, G = self.shape
+        if not 0 <= k < K:
+            raise IndexError('Invalid state.')
+        if k != self.which:
+            self.plane = self.which = None
+            cells = self.cells
+            out = np.empty((D, G), dtype=np.uint32)
+            if self.lib.law_cells_plane_c(D, G, *cells.arrays, address(cells.index[k*D:]), address(cells.rows), address(out)):
+                raise RuntimeError('Cannot project ordered cell counts.')
+            self.plane, self.which = out, k
+        return self.plane
+
+    def destinations(self, mass, trace=None, work=None):
+        K, D, G = self.shape
+        cells = self.cells
+        if mass.shape != (K, D):
+            raise ValueError('Unexpected shape of donor sizes.')
+        for a, shape in ((trace, (D, K, K)), (work, (5,))):
+            if a is not None and (a.shape != shape or a.dtype != np.float64 or not a.flags.carray):
+                raise ValueError('Invalid donor comparison buffer.')
+        here = np.ascontiguousarray(mass > 0., dtype=np.uint8)
+        to = np.empty((D, K), dtype=np.int64)
+        rc = self.lib.law_cells_destinations_c(
+            K, D, G, *cells.arrays, address(cells.index), address(cells.rows),
+            address(np.ascontiguousarray(mass, dtype=np.float64)), here.ctypes.data_as(ct.POINTER(ct.c_uint8)),
+            address(to), None if trace is None else address(trace), None if work is None else address(work),
+        )
+        if rc == -2:
+            raise MemoryError('Cannot allocate the donor profile.')
+        if rc:
+            raise RuntimeError('Cannot compare donor profiles.')
+        return to
+
+    def remap(self):
+        self.plane = self.which = None
+        cells = self.cells
+        cells.arrange(cells.state)
+        cells.initial = cells.cache = cells.which = None
+        cells._idx_built = False
+        cells._st_ptr = None
+
+
+def ordered(Y,sample,state,K,D,chunk,backend,auto=None):
     if backend=='numpy'or not (sp.isspmatrix_csr(Y)and Y.has_canonical_format):return None
     if Y.data.dtype not in (np.dtype(np.float32),np.dtype(np.float64))or Y.indices.dtype not in (np.dtype(np.int32),np.dtype(np.int64)):return None
     if not 0<D<=2**53//np.iinfo(np.uint32).max or K<=0 or chunk<=0 or Y.shape[1]==0:return None
@@ -395,4 +461,11 @@ def ordered(Y,sample,state,K,D,chunk,backend):
     from ._backends import _load_cpp_lib
     lib=_load_cpp_lib()
     if lib is None or not hasattr(lib,"law_cells_gather_c"):return None
-    return OrderedCells(Y,sample,state,K,D,lib).collect(Y,chunk,backend)
+    project = None
+    if auto is not None and hasattr(lib, "law_cells_plane_c"):
+        workers = min(D, lib.pql_workers_c())
+        padded = (K + 7) // 8 * 8
+        profiles = (4*K + 24)*workers + 8*(K + padded + 5) if auto else 0
+        if 4 * D < K * D and profiles < 4 * K * D:
+            project = lib
+    return OrderedCells(Y,sample,state,K,D,lib).collect(Y,chunk,backend,project)

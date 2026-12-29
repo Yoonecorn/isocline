@@ -240,9 +240,11 @@ class _PrecomputedSquares:
         u_d = np.ascontiguousarray(np.bincount(d_all, weights=r_norm * r_norm, minlength=D), dtype=np.float64)
         M0_d = np.bincount(d_all, weights=r_norm * (t_d[d_all] - r_norm) * (u_d[d_all] - r_norm * r_norm), minlength=D)
         sub_m0 = np.zeros((D, G), dtype=np.float64)
-        run_pgf = getattr(rw.lib, 'iso_pages_pgf_integral_c', None)
-        if run_pgf is not None and rw.short and all(dt == np.dtype(np.uint8) for _, _, dt, _ in rw._pages):
-            _pi32, _pi64, _pu16, _pu8, _pd = ctypes.POINTER(ctypes.c_int32), ctypes.POINTER(ctypes.c_int64), ctypes.POINTER(ctypes.c_uint16), ctypes.POINTER(ctypes.c_uint8), ctypes.POINTER(ctypes.c_double)
+        _vcode_map = {np.dtype(np.uint8): 1, np.dtype(np.uint16): 2, np.dtype(np.int32): 4, np.dtype(np.float32): -4, np.dtype(np.float64): -8}
+        run_typed = getattr(rw.lib, 'iso_pages_pgf_integral_typed_c', None)
+        if run_typed is not None and rw.coltype in (np.uint16, np.int32) and all(dt in _vcode_map for _, _, dt, _ in rw._pages):
+            _pi32, _pi64, _pu8, _pd = ctypes.POINTER(ctypes.c_int32), ctypes.POINTER(ctypes.c_int64), ctypes.POINTER(ctypes.c_uint8), ctypes.POINTER(ctypes.c_double)
+            idx_code = 2 if rw.coltype == np.uint16 else 4
             for pi in range(len(rw._pages)):
                 lo = pi * rw.span
                 ptr, ix, x = rw._read(pi)
@@ -252,16 +254,20 @@ class _PrecomputedSquares:
                 d_sl = np.ascontiguousarray(self._donor[lo : lo + nr], dtype=np.int32)
                 s_sl = np.ascontiguousarray(st_i32[lo : lo + nr], dtype=np.int32)
                 e_sl = np.ascontiguousarray(self._depth[lo : lo + nr], dtype=np.float64)
-                run_pgf(nr, G, D, int(k), d_sl.ctypes.data_as(_pi32), s_sl.ctypes.data_as(_pi32), e_sl.ctypes.data_as(_pd),
-                        ptr.ctypes.data_as(_pi64), ix.ctypes.data_as(_pu16), x.ctypes.data_as(_pu8),
-                        inv_mean.ctypes.data_as(_pd), t_d.ctypes.data_as(_pd), u_d.ctypes.data_as(_pd),
-                        C_f.ctypes.data_as(_pd), y2_f.ctypes.data_as(_pd),
-                        d_out.ctypes.data_as(_pd), b_out.ctypes.data_as(_pd), a_out.ctypes.data_as(_pd),
-                        sub_m0.ctypes.data_as(_pd), has_unit.ctypes.data_as(_pu8))
-            valid_d = n_d >= 3
-            if np.any(valid_d):
-                d_out[valid_d] += (C_f[valid_d] * C_f[valid_d] - y2_f[valid_d]) * (M0_d[valid_d, None] - sub_m0[valid_d])
-            return d_out, b_out, a_out, has_unit
+                rc_p = run_typed(nr, G, D, int(k), d_sl.ctypes.data_as(_pi32), s_sl.ctypes.data_as(_pi32), e_sl.ctypes.data_as(_pd),
+                                 ptr.ctypes.data_as(_pi64), ctypes.c_void_p(ix.ctypes.data), idx_code,
+                                 ctypes.c_void_p(x.ctypes.data), _vcode_map[x.dtype],
+                                 inv_mean.ctypes.data_as(_pd), t_d.ctypes.data_as(_pd), u_d.ctypes.data_as(_pd),
+                                 C_f.ctypes.data_as(_pd), y2_f.ctypes.data_as(_pd),
+                                 d_out.ctypes.data_as(_pd), b_out.ctypes.data_as(_pd), a_out.ctypes.data_as(_pd),
+                                 sub_m0.ctypes.data_as(_pd), has_unit.ctypes.data_as(_pu8))
+                if rc_p:
+                    break
+            else:
+                valid_d = n_d >= 3
+                if np.any(valid_d):
+                    d_out[valid_d] += (C_f[valid_d] * C_f[valid_d] - y2_f[valid_d]) * (M0_d[valid_d, None] - sub_m0[valid_d])
+                return d_out, b_out, a_out, has_unit
         return _Squares(rw, self._donor, self._strata, self._depth, (self._K, D, G), rw.span, 'auto').pgf_integral(k, C_f, y2_f)
 
 
@@ -410,25 +416,26 @@ class RowWindows:
         return True
 
     def moments_for_test(self, donor, strata, K, D, size):
-        """Single-pass streaming (C, Q, T) reduction across RowWindows pages when compact uint8 counts fit in <= 512 MiB."""
-        if not self.short or self.lengths is None or not hasattr(self.lib, 'iso_group_triples_add'):
+        """Single-pass streaming (C, Q, T) reduction across RowWindows pages (uint8/uint16/int32/float32/float64) when (C, Q, T) fit in <= 512 MiB."""
+        _vcode_map = {np.dtype(np.uint8): 1, np.dtype(np.uint16): 2, np.dtype(np.int32): 4, np.dtype(np.float32): -4, np.dtype(np.float64): -8}
+        if self.lengths is None or not hasattr(self.lib, 'iso_group_triples_add_typed') or self.coltype not in (np.uint16, np.int32):
             return None
         n, g = self.shape
-        if self.maximum <= 1 or self.maximum > 255 or K * D * g * 24 > (512 << 20):
+        if not self._all_integral or self.maximum <= 1 or K * D * g * 24 > (512 << 20):
             return None
-        if any(dt != np.dtype(np.uint8) for _, _, dt, _ in self._pages):
+        if any(dt not in _vcode_map for _, _, dt, _ in self._pages):
             return None
         grouped = self.groups(donor, strata, K, D, size)
         if grouped is None:
             return None
         key, L, S2, S3, count = grouped
-        if float(self.maximum) * float(L.max()) > float(np.iinfo(np.uint32).max):
-            return None
         C = np.zeros((K, D, g), dtype=np.float64)
         Q = np.zeros((K, D, g), dtype=np.float64)
         T = np.zeros((K, D, g), dtype=np.float64)
-        run = self.lib.iso_group_triples_add
+        run = self.lib.iso_group_triples_add_typed
+        idx_code = 2 if self.coltype == np.uint16 else 4
         depth = np.ascontiguousarray(self.lengths, dtype=np.float64)
+        _pi64, _pd = ctypes.POINTER(ctypes.c_int64), ctypes.POINTER(ctypes.c_double)
         for pi in range(len(self._pages)):
             lo = pi * self.span
             ptr, ix, x = self._read(pi)
@@ -437,9 +444,9 @@ class RowWindows:
                 continue
             k_sl = np.ascontiguousarray(key[lo : lo + nr], dtype=np.int64)
             d_sl = np.ascontiguousarray(depth[lo : lo + nr], dtype=np.float64)
-            _pi64, _pu16, _pu8, _pd = ctypes.POINTER(ctypes.c_int64), ctypes.POINTER(ctypes.c_uint16), ctypes.POINTER(ctypes.c_uint8), ctypes.POINTER(ctypes.c_double)
-            rc = run(nr, K * D, g, k_sl.ctypes.data_as(_pi64), ptr.ctypes.data_as(_pi64), ix.ctypes.data_as(_pu16), x.ctypes.data_as(_pu8), d_sl.ctypes.data_as(_pd),
-                     C.ctypes.data_as(_pd), Q.ctypes.data_as(_pd), T.ctypes.data_as(_pd))
+            rc = run(nr, K * D, g, k_sl.ctypes.data_as(_pi64), ptr.ctypes.data_as(_pi64),
+                     ctypes.c_void_p(ix.ctypes.data), idx_code, ctypes.c_void_p(x.ctypes.data), _vcode_map[x.dtype],
+                     d_sl.ctypes.data_as(_pd), C.ctypes.data_as(_pd), Q.ctypes.data_as(_pd), T.ctypes.data_as(_pd))
             if rc:
                 return None
         valid = (key >= 0) & (depth > 0.0)
@@ -845,6 +852,19 @@ class _RowWindowView(RowWindows):
     def close(self):
         # Owner RowWindows closes the shared file.
         pass
+
+    def moments_for_test(self, donor, strata, K, D, size):
+        """Delegate single-pass typed C++ reduction to parent RowWindows, masking dropped rows with -1."""
+        parent_n = self._parent.shape[0]
+        full_d = np.zeros(parent_n, dtype=np.int32)
+        full_s = np.full(parent_n, -1, dtype=np.int32)
+        full_d[self._idx] = np.asarray(donor, dtype=np.int32)
+        full_s[self._idx] = np.asarray(strata, dtype=np.int32)
+        res = self._parent.moments_for_test(full_d, full_s, K, D, size)
+        if res is None:
+            return None
+        res["ell"] = np.ascontiguousarray(res["ell"][self._idx], dtype=np.float64)
+        return res
 
     def subset_rows(self, keep_idx: np.ndarray) -> "RowWindows":
         return _RowWindowView(self._parent, self._idx[np.asarray(keep_idx, dtype=np.int64)])

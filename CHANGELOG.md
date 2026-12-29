@@ -1,6 +1,15 @@
 # Changelog
 
-All notable changes to Isocline (`isocline`).
+## [1.2.0] - 2026-12-29
+
+### Added
+- **Zero-dependency `.pbx` (PBX v1) ingestion** (`src/isocline/_pbx.py`, `isocline.de()`, `isocline.bulk()`): reads local `.pbx` files, `file://` URLs, `http(s)://` URLs (Range requests with cleaned temp-file fallback), multi-`.pbx` lists/tuples (direct CSR stacking or deterministic `gene/name` intersection in first-file order), and `pbx-manifest/v1` JSON/JSON.gz manifests with `cell_mask` support. Works with zero new mandatory dependencies (`isocline.bulk("x.pbx", ...)` requires no `anndata`), strips legacy trajectory metadata cleanly, preserves fractional EM counts and proteomics `NaN`s, enforces strict int32/CSR/bounded-deflate bounds, and achieves `0.0` bit-exact parity across `25.9M` real nonzeros.
+- **Exact unit-weight Cauchy combination of state-level omnibus and standardized global-mean evidence (`_either`):** lifts 5-cohort multi-donor single-cell `AUCC@500` vs `edgeR-QLF` from `0.5079` to **`0.5663` (`+5.84 pp`)**, improving all 5 real cohorts (Kong IBD `0.2686 -> 0.3843`, Wilk COVID `0.3684 -> 0.4051`, TMS Muscle `0.6139 -> 0.6729`, Kang 2018 `0.7696 -> 0.7955`, Haber 2017 `0.5188 -> 0.5736`) with zero tuning knobs.
+- **Fused C++ Frisch-Waugh-Lovell directional partial-leverage variance scaling:** measures Kish/Simpson effective cluster replication `(1 - 1/C_n) / (1 - sum_c s_{c,g}^2) >= 1.0` using positive within-cluster Fisher-information aggregation (exact `1.000000` on balanced independent and longitudinal block designs), slashing singleton boundary-donor cubic B-spline false positives from `104.0` to **`0.0`** (`5/5` seeds) at `100%` planted spline recall, cutting Pancreas unseen-21 worst FP `69 -> 0`, Pancreas 28 `0.71/8 -> 0.21/4`, and all heavy-tailed `t_3` 1v6 and `D=12` log-dose/outlier FWER stress tests to `0`.
+- **Cross-platform macOS `std::thread` & Windows MSVC native parallelism:** native `std::thread` pool (`law_mt`) on `!defined(_OPENMP)` builds (Apple Clang) with `0.0` exact parity vs OpenMP, clean MSVC scalar compilation, `std::ldexp` shift-width safety for `q >= 32` matrix contrasts, and NumPy 2.6.0 `np.require(..., requirements=['C', 'A'])` compatibility.
+
+### Performance & Memory
+- **Streaming state-profile bounds (`_StatePlanes`) & zero-scratch per-donor scan (`law_per_donor_scan_c`):** on dedicated uncontended 16-vCPU hardware under identical default environments, `2.0M × 25k × 500d (K=50, p=8)` speeds up **`367.93 -> 218.13 s` (`1.69x`)** while dropping peak RSS **`4,592.7 -> 4,141.5 MiB` (`-451 MiB`)**; `500k × 25k × 500d (K=50, p=8)` speeds up **`376.25 -> 249.60 s` (`1.51x`)** at **`3,964.7 -> 3,714.5 MiB` (`-250 MiB`)**; `300k × 25k × 120d (K=35, p=10)` speeds up **`84.85 -> 70.76 s` (`1.20x`)**; and backed `hi500` drops peak RSS **`7.14x`** (`4,009.3 -> 561.4 MiB`, `2.08x` faster).
 
 ## [1.1.0] - 2026-12-28
 

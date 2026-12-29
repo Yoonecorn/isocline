@@ -220,6 +220,14 @@ def _configure_c_abi(lib):
                 c_i64p, c_i64p, c_dp, ctypes.POINTER(ctypes.c_uint32), c_dp, c_dp, c_dp, c_i64p,
             ]
             lib.law_cells_gather_c.restype = ctypes.c_int
+        if hasattr(lib, "law_cells_plane_c"):
+            csr = [c_i64p, c_vp, ctypes.c_int, c_vp, ctypes.c_int, c_i64p, c_i64p]
+            lib.law_cells_plane_c.argtypes = [ctypes.c_int64, ctypes.c_int64, *csr, ctypes.POINTER(ctypes.c_uint32)]
+            lib.law_cells_plane_c.restype = ctypes.c_int
+            lib.law_cells_destinations_c.argtypes = [
+                ctypes.c_int, ctypes.c_int, ctypes.c_int64, *csr, c_dp, ctypes.POINTER(ctypes.c_uint8), c_i64p, c_dp, c_dp,
+            ]
+            lib.law_cells_destinations_c.restype = ctypes.c_int
         if hasattr(lib, "law_cells_moment_c"):
             lib.law_cells_moment_c.argtypes = [
                 ctypes.c_int64, ctypes.c_int64, c_i64p, ctypes.c_void_p, ctypes.c_int,
@@ -229,6 +237,12 @@ def _configure_c_abi(lib):
     if hasattr(lib, "iso_group_triples_add"):
         lib.iso_group_triples_add.argtypes = [ctypes.c_int64, ctypes.c_int64, ctypes.c_int64, ctypes.POINTER(ctypes.c_int64), ctypes.POINTER(ctypes.c_int64), ctypes.POINTER(ctypes.c_uint16), ctypes.POINTER(ctypes.c_uint8), ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double)]
         lib.iso_group_triples_add.restype = ctypes.c_int
+    if hasattr(lib, "iso_group_triples_add_typed"):
+        lib.iso_group_triples_add_typed.argtypes = [ctypes.c_int64, ctypes.c_int64, ctypes.c_int64, ctypes.POINTER(ctypes.c_int64), ctypes.POINTER(ctypes.c_int64), ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_int, ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double)]
+        lib.iso_group_triples_add_typed.restype = ctypes.c_int
+    if hasattr(lib, "iso_pages_pgf_integral_typed_c"):
+        lib.iso_pages_pgf_integral_typed_c.argtypes = [ctypes.c_int64, ctypes.c_int64, ctypes.c_int, ctypes.c_int, ctypes.POINTER(ctypes.c_int32), ctypes.POINTER(ctypes.c_int32), ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_int64), ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_int, ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_uint8)]
+        lib.iso_pages_pgf_integral_typed_c.restype = ctypes.c_int
     return lib
 
 
@@ -549,14 +563,12 @@ def csr_accum_disp_tile_zero_copy_cpp(
 def csr_scan_cpp(csr):
     if getattr(_NUMPY_ONLY, 'active', False):
         return None
-    if getattr(_NUMPY_ONLY, 'active', False):
-        return None
     """Row sums of a CSR matrix of floats, and what its values are: (all finite, smallest, largest, zeros stored, values that are no whole numbers). None: not available."""
     lib = _CPP_LIB if _CPP_LIB is not None else _load_cpp_lib()
     if lib is None or not hasattr(lib, "csr_scan_c") or csr.data.dtype not in (np.float32, np.float64):
         return None
-    ptr = np.require(csr.indptr, dtype=np.int64, requirements="CA")
-    data = np.require(csr.data, requirements="CA")
+    ptr = np.require(csr.indptr, dtype=np.int64, requirements=["C", "A"])
+    data = np.require(csr.data, requirements=["C", "A"])
     if ptr[0] != 0 or ptr[-1] > data.size or np.any(ptr[1:] < ptr[:-1]):
         raise ValueError("Invalid CSR row pointers")
     total, what = np.empty(csr.shape[0]), np.empty(5)
@@ -579,7 +591,7 @@ def umi_rows_cpp(csr, logged, tolerances, *, convert=False, steps=None, certific
     if lib is None or not hasattr(lib, 'umi_rows_c'):
         return None
     n = csr.shape[0]
-    ptr = np.require(csr.indptr, dtype=np.int64, requirements="CA")
+    ptr = np.require(csr.indptr, dtype=np.int64, requirements=["C", "A"])
     data = csr.data
     if (ptr.shape != (n + 1,) or ptr[0] != 0 or ptr[-1] > data.size
             or np.any(ptr[1:] < ptr[:-1]) or data.ndim != 1):
@@ -587,7 +599,7 @@ def umi_rows_cpp(csr, logged, tolerances, *, convert=False, steps=None, certific
     # CSR reserves may extend beyond the last logical entry.
     data = data[:ptr[-1]]
     compute = steps is None
-    steps = np.empty(n, dtype=np.float64) if compute else np.require(steps, dtype=np.float64, requirements="CA")
+    steps = np.empty(n, dtype=np.float64) if compute else np.require(steps, dtype=np.float64, requirements=["C", "A"])
     if steps.shape != (n,):
         raise ValueError('One UMI step per row is required')
     check = not convert or certificate is not None
@@ -606,7 +618,7 @@ def umi_rows_cpp(csr, logged, tolerances, *, convert=False, steps=None, certific
             # dtype=float64 matches the reference's cast *before* expm1.
             z = np.expm1(data[a:b], dtype=np.float64)
         else:
-            z = np.require(data[a:b], dtype=np.float64, requirements="CA")
+            z = np.require(data[a:b], dtype=np.float64, requirements=["C", "A"])
         if not np.all(np.isfinite(z)):
             return None
         work = np.empty_like(z) if compute else None

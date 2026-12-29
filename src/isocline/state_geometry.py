@@ -443,16 +443,22 @@ def _table():
 
 def _shared(e):
     """Log likelihood of every share of donors that hold both kinds, given each donor's log evidence."""
-    return np.logaddexp(np.log1p(-SHARES)[:, None], np.log(SHARES)[:, None] + e[None]).sum(axis=1)
+    r, e = SHARES[:, None], e[None]
+    # log(1-r+r exp(e)), factoring out exp(e) for positive e. A donor with no evidence contributes exactly zero.
+    return (np.maximum(e, 0.0) + np.log1p(np.where(e > 0.0, 1.0 - r, r) * np.expm1(-np.abs(e)))).sum(axis=1)
 
 
-def _log_sum(e):
-    top = np.max(e)
-    return float(top + np.log(np.sum(np.exp(e - top))))
-
-
-def _log_mean(e):
-    return _log_sum(e) - math.log(len(e))
+def _log_mean(e, log_weights=None, count=None):
+    """Log of a mean of odds. Keep the numerator and denominator identical when every log odds is zero."""
+    if log_weights is None:
+        values, mass = e, len(e) if count is None else count
+    else:
+        relative = log_weights - np.max(log_weights)
+        values, mass = e + relative, np.exp(relative).sum()
+    top = np.max(values)
+    if top == -np.inf:
+        return -np.inf
+    return float(top + np.log(np.exp(values - top).sum() / mass))
 
 
 class _Cells:
@@ -699,10 +705,10 @@ def _cut(Z, axes, store, rows, size, donor, lib):
         x[:, :k] = Y @ V.T
         on = np.flatnonzero(G[:, 0] > 0.0)
         e = _judge(x, reach, dy, D, G, lib)[on]
-        score.append(_log_sum(e + G[on, 0] - _log_sum(G[on, 0])))  # gaps that are deeper here count more there
+        score.append(_log_mean(e, G[on, 0]))  # gaps that are deeper here count more there
         j = on[int(np.argmax(e))]
         found.append((float(np.max(e)), "chart" if j < k else "molecules", V[j] if j < k else W[:, j], G[j, 1]))
-    if not found or _log_sum(np.array(score)) <= LN2:  # their mean over both halves
+    if not found or _log_mean(np.array(score), count=2) <= 0.0:  # an absent proposal contributes zero odds
         return None
     kind = max(found, key=lambda x: x[0])[1]  # found again on both halves together, from where either showed it
     w, place = (np.stack([x[i] for x in found if x[1] == kind]) for i in (2, 3))
@@ -795,10 +801,15 @@ def strays(st, state, donor, native=True):
     """Cells of a donor in a state that belong elsewhere: all of them go to another state in which the donor has cells, if their molecules, all together, are more likely under that state's
     profile. Profiles are those of the other donors, with one molecule per gene shared out like all molecules; counts scatter around them with the variance that donors have, one number for all.
     st: sums over the cells of every donor and state; they, and the state of every cell, are changed in place."""
+    from .math_core import _StatePlanes
+
     here = np.asarray(st["L"]) > 0.0
     C = st["C"]
     lib, own = _lib("auto" if native else "numpy"), np.arange(len(here))
-    if lib is not None and C.dtype in (np.float64, np.uint32) and C.flags.c_contiguous:
+    projected = isinstance(C, _StatePlanes)
+    if projected:
+        to = C.destinations(st["L"])
+    elif lib is not None and C.dtype in (np.float64, np.uint32) and C.flags.c_contiguous:
         K, D, G = C.shape
         common = C.sum(axis=(0, 1), dtype=np.float64)
         gene = np.flatnonzero(common)
@@ -810,7 +821,7 @@ def strays(st, state, donor, native=True):
         to = np.where(here.T & (fit.max(axis=2) > fit[:, own, own]), fit.argmax(axis=2), own)
     moves = [(d, k, to[d, k]) for d, k in zip(*np.nonzero(to != own))]
     for name in ("C", "L", "S2", "S3", "S4", "count", "full", "Q", "T"):
-        if name not in st:
+        if name not in st or (projected and name == "C"):
             continue
         part = [(d, k, j, st[name][k, d].copy()) for d, k, j in moves]
         for d, k, j, x in part:
@@ -818,3 +829,5 @@ def strays(st, state, donor, native=True):
             st[name][j, d] += x
     on = state >= 0
     state[on] = to[donor[on], state[on]]
+    if projected and moves:
+        C.remap()

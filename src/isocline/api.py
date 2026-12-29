@@ -15,13 +15,14 @@ import scipy.sparse as sp
 import scipy.stats as stats
 from statsmodels.stats.multitest import multipletests
 
+from ._pbx import is_pbx_input, load_pbx_as_anndata, load_pbx_matrix
 from . import evidence as _ev
 from ._backends import csr_scan_cpp, force_numpy_backend, resolve_backend
 from ._design import build_design_and_contrast, snap_block_constant_metadata
 from ._scale import _is_strictly_binary_matrix, linear_scale, scale_csr_columns
 from .manifold import build_pure_graph_manifold, diffuse_stratum_fields, interpolate_cell_isoclines
 from ._windows import RowWindows, row_windows
-from .math_core import canonicalize_sparse_checked, compute_strata_sufficient_stats, iter_row_chunks
+from .math_core import _StatePlanes, _statistics, canonicalize_sparse_checked, compute_strata_sufficient_stats, iter_row_chunks
 from .state_geometry import find_states, pooled_hollow_chart, strays
 
 
@@ -226,7 +227,7 @@ def _state_tables(r, states, K, names, gene_names):
 # ---------------------------------------------------------------------------
 def bulk(
     counts,
-    metadata: pd.DataFrame,
+    metadata: pd.DataFrame | None,
     formula: str,
     contrast,
     gene_names=None,
@@ -244,7 +245,7 @@ def bulk(
 
 def _bulk_impl(
     counts,
-    metadata: pd.DataFrame,
+    metadata: pd.DataFrame | None,
     formula: str,
     contrast,
     gene_names=None,
@@ -264,7 +265,17 @@ def _bulk_impl(
     """
     t0 = time.perf_counter()
     b = resolve_backend(backend)
-    if isinstance(counts, pd.DataFrame):
+    if is_pbx_input(counts):
+        Y, pbx_obs, pbx_genes = load_pbx_matrix(counts)
+        if gene_names is None:
+            gene_names = pbx_genes
+        if metadata is None:
+            meta = _drop_unused_categories(pbx_obs)
+        else:
+            if len(metadata) != Y.shape[0]:
+                raise ValueError(f'metadata has {len(metadata)} rows, expected {Y.shape[0]} to match .pbx samples.')
+            meta = _drop_unused_categories(metadata)
+    elif isinstance(counts, pd.DataFrame):
         if gene_names is None:
             gene_names = [str(g) for g in counts.columns]
         if metadata.index.has_duplicates:
@@ -528,6 +539,8 @@ def _de_impl(
     donor_metadata: covariates by donor, if they are not columns of `adata.obs`.
     """
     b = resolve_backend(backend)
+    if is_pbx_input(adata):
+        adata = load_pbx_as_anndata(adata)
     store = row_windows(canonicalize_sparse_checked(adata.layers[layer] if layer is not None else adata.X), chunk_size, native=b != "numpy")
     try:
         Y = linear_scale(store, native=b != "numpy", single_cells=adata.obs[donor_key].duplicated().any() if donor_key in adata.obs.columns else True)
@@ -592,10 +605,11 @@ def _de(adata, Y, donor_key, formula, contrast, basis, strata_key, donor_metadat
         )
 
     def add_up():
-        st = compute_strata_sufficient_stats(Y, donor_idx, strata, K=K, D=D, backend=b, chunk_size=chunk_size)
+        st = _statistics(Y, donor_idx, strata, K, D, b, chunk_size, auto)
         if auto and K > 1:
             strays(st, strata, donor_idx, native=(b != 'numpy'))
-        _pack_state_buffers(st)
+        if not isinstance(st["C"], _StatePlanes):
+            _pack_state_buffers(st)
         return st
 
     st = add_up()

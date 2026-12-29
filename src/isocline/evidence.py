@@ -58,7 +58,9 @@ def configure(lib):
         "law_pair_free_c": [at],
         "law_pair_order_c": [at, i, i, i, _D, _I, _U, _D],
         "law_pair_cr2_c": [i, i64, i, i, at, _I] + [_D] * 6 + [_U],
+        "law_final_cr2_c": [at] + [_D] * 7 + [_U, _D],
         "law_close_c": [at],
+        "law_contrast_order_c": [i64, i64, i64, _D, _D, _D],
         "law_shift_c": [at, _D, _D],
         "law_look_c": [at, f64, f64, f64, i, _D, i64, _D, _D],
         "law_fit_c": [at, _D, _D, _D, _B, _I, _I, i64, f64, _D],
@@ -76,11 +78,11 @@ def configure(lib):
         "law_zero_c": [i64, i, i] + [_D] * 5 + [f64, f64, _D],
         "law_effects_c": [i64, i, i, i] + [_D] * 6 + [f64, _D, _D],
         "law_medians_c": [i64, i64, _D, _D, i, _D],
-        "law_per_donor_begin_c": [i64, i64, _D, _D, _D, _D, _D],
+        "law_per_donor_scan_c": [i64, i64, at, i, _I, _D, _D, _D, _D],
         "law_evidence_c": [i64, i, i, i, i, i, i] + [_D] * 8 + [f64, f64, _D, _I, _D, _D, i, f64, _D, i, _D, _D, _D, _D, _F, _F, _F, _D],
         "law_pool_c": [i64, i, i64, _F, _F, _D, _D],
         "law_sum_own_c": [i, i64, _I, i, i, i, _F, _U, _D, _D, _D, i, f64, _D, _D, _I, i64, _D, _D],
-        "law_cr2_c": [i, i64, i, i, _D, _D, _D, _D, _D, _D, _D, _D, _D, _D, _U],
+        "law_cr2_c": [i, i64, i, i, _D, _D, _D, _D, _D, _D, _D, _D, _D, _D, _U, _D],
         "law_pursue_c": [i64, i, _D, _L, i, i, _D, i, i, _I, _L, _D],
         "law_gaps_c": [i64, i, _D, _L, i, i, _I, _L, _D],
         "law_between_c": [i64, i, _D, _D, _L, i, _D, _D],
@@ -98,6 +100,7 @@ def configure(lib):
     for name, args, back in (
         ("law_pair_table_c", [i, i64, *source] + [_D] * 4 + [_I], at),
         ("law_pair_open_c", [at, i, i64, i, i, _I] + [_D] * 5, at),
+        ("law_final_rows_c", [at], _D),
         ("law_open_c", [i64, i64, i, i, *source, i64] + [_D] * 8 + [_I], at),
         ("law_table_c", [at, i, i, i, f64, f64, f64, f64, f64] + [_D] * 5, i64),
         ("law_shapes_c", [i64, i, i, _D, _D, _I, _D, f64, i, _I, i, _D, f64, _D, _D], i),
@@ -242,6 +245,19 @@ class Fits:
             self.node = None
 
     __del__ = close
+
+    def final_rows(self, pc, order):
+        """Use the fitted donor offsets as transient, unrounded variance storage."""
+        slot = self.lib.law_final_rows_c(self.node)
+        if not slot:
+            raise ValueError("This node has no final variance workspace.")
+        rows = np.ctypeslib.as_array(slot, shape=self.shape)
+        if isinstance(pc, tuple):
+            np.multiply.outer(pc[0], pc[1][order], out=rows)
+            np.log1p(rows, out=rows)
+        else:
+            np.take(pc, order, axis=1, out=rows)
+        return rows
 
     def shift(self, m, zero=None):
         """Sizes of the donors change by the factor exp(m); zero: what this takes from the tested coefficients."""
@@ -939,18 +955,18 @@ def _evidence(A, bt, b, v, x2, s2, q, pi, rho, c0, delta, tail, lib, odd, order,
         summ = np.stack([(w * b).sum(1), (w * v).sum(1), (w * x2).sum(1), ((d * la).sum(1) * b).sum(1) / tot if q == 1 else zero, (d * neg).sum((1, 2)) / tot if q == 1 else zero,
                          d[:, s2 == 0].sum((1, 2)) / tot, (w * share).sum(1)], axis=1)
     if cal_t:
-        zr0 = np.interp(-p0, -tail, ZFINE)
-        zq0 = np.interp(-p0, -rt, ZFINE)
+        zr0 = _inv_tail_at(tail, p0)
+        zq0 = _inv_tail_at(rt, p0)
         sc0 = np.where(zr0 > 1e-12, np.minimum(zq0 / np.where(zr0 > 1e-12, zr0, 1.0), 1.0), 1.0)
         e0 = e0 * (sc0 * sc0)
         p_grid = np.exp(lP.astype(np.float64))
-        zr_g = np.interp(-p_grid, -tail, ZFINE)
-        zq_g = np.interp(-p_grid, -rt, ZFINE)
+        zr_g = _inv_tail_at(tail, p_grid)
+        zq_g = _inv_tail_at(rt, p_grid)
         sc_g = np.where(zr_g > 1e-12, np.minimum(zq_g / np.where(zr_g > 1e-12, zr_g, 1.0), 1.0), 1.0)
         E = (E.astype(np.float64) * (sc_g * sc_g)).astype(np.float32)
     E = np.maximum.accumulate(E, axis=1)
     for g in range(G):
-        ze = np.maximum.accumulate(np.interp(-np.exp(lP[g].astype(np.float64)), -rt, ZFINE))
+        ze = np.maximum.accumulate(_inv_tail_at(rt, np.exp(lP[g].astype(np.float64))))
         j = np.clip(np.searchsorted(ze[1:J - 1], NOISE), 0, J - 2)
         d = ze[j + 1] - ze[j]
         re = np.sqrt(E[g])
@@ -1138,11 +1154,71 @@ def _eb_cr2_scale(R_g, nu_g, ok_g):
     d0 = _smyth_d0(max(ve_mad, ve_up))
     if not np.isfinite(d0):
         return np.full(G, R0), math.inf
-    scale = np.where(ok_g, (d0 * R0 + nu_g * np.maximum(R_g, 1.0)) / (d0 + nu_g), R0)
+    scale = np.where(ok_g, (d0 * R0 + nu_g * np.maximum(R_g, 0.0)) / (d0 + nu_g), R0)
     return np.clip(scale, 1.0, 1e6), float(d0 + np.median(nu_ok))
 
 
-def _cluster_cr2_eb(C_mat, LL, X, q, coef, E_vec, off, pc, wt, cluster, lib=None):
+
+def _fwl_replication_scale(LL, X, q, coef, E_vec, off, pc, wt, inv_cl, C_n):
+    """Exact dimensionless FWL directional replication factor (1 - 1/C_n) / (1 - sum_c s_{c,g}^2) >= 1.0.
+
+    Measures the Kish/Simpson effective cluster replication n_eff = 1 / sum_c s_c^2 along each gene's
+    fitted Frisch-Waugh-Lovell contrast direction u_{d,g} . b1_g. Equals 1.000000 identically on every
+    balanced design, is strictly scale/rotation/permutation invariant, and protects multi-df splines and
+    skewed continuous contrasts against singleton boundary-donor leverage masking (h_dd -> 1).
+    """
+    D, p = X.shape
+    G = len(E_vec)
+    p0 = p - q
+    if C_n <= 1 or p0 <= 0 or G == 0:
+        return np.ones(G, dtype=np.float64)
+    X0 = np.ascontiguousarray(X[:, :p0], dtype=np.float64)
+    X1 = np.ascontiguousarray(X[:, p0:], dtype=np.float64)
+    cf = coef.T if (coef.shape == (p, G) and p != G) else coef  # (G, p)
+    b1 = np.ascontiguousarray(cf[:, p0:], dtype=np.float64)     # (G, q)
+    base = LL[:, None] + (0.0 if off is None else off)
+    mu = np.exp(np.clip(base + X @ cf.T, -35.0, 35.0))
+    pc_v = 0.0 if pc is None else (np.log1p(np.outer(pc[0], pc[1])) if isinstance(pc, tuple) else pc)
+    phi = np.maximum(E_vec[None, :] + pc_v, 0.0)
+    W = mu / np.maximum(1.0 + phi * mu, 1e-30)
+    if wt is not None:
+        W = W * wt
+
+    # Pure 2D BLAS projection of (X1 @ b1.T) orthogonal to X0 under W_g (ZERO 3D (D, G, q) allocations!):
+    y1 = X1 @ b1.T  # (D, G)
+    if p0 == 1:
+        x0 = X0[:, 0]
+        h00 = (x0 * x0) @ W + 1e-12              # (G,)
+        rhs = (x0[:, None] * W * y1).sum(axis=0) # (G,)
+        res = y1 - np.outer(x0, rhs / h00)       # (D, G)
+    else:
+        X0_out = (X0[:, :, None] * X0[:, None, :]).reshape(D, p0 * p0)  # (D, p0*p0)
+        H0 = (W.T @ X0_out).reshape(G, p0, p0)                          # (G, p0, p0)
+        H0[:, np.arange(p0), np.arange(p0)] += 1e-10
+        rhs = (W * y1).T @ X0                                           # (G, p0)
+        g0 = np.linalg.solve(H0, rhs[:, :, None])[:, :, 0]              # (G, p0)
+        res = y1 - X0 @ g0.T                                            # (D, G)
+
+    # Exact weighted FWL contrast contribution per donor (or aggregated per independent cluster):
+    ub = np.sqrt(np.maximum(W, 0.0)) * res  # (D, G)
+    if C_n == D:
+        ub2 = ub * ub
+    else:
+        ub2 = np.zeros((C_n, G), dtype=np.float64)
+        np.add.at(ub2, inv_cl, ub * ub)
+
+    tot = np.sum(ub2, axis=0)
+    ok = tot > 1e-18
+    out = np.ones(G, dtype=np.float64)
+    if np.any(ok):
+        s = ub2[:, ok] / tot[None, ok]
+        one_minus_h = np.maximum(1.0 - np.sum(s * s, axis=0), 1e-6)
+        unif = 1.0 - 1.0 / float(C_n)
+        out[ok] = np.clip(unif / one_minus_h, 1.0, 1e6)
+    return out
+
+
+def _cluster_cr2_eb(C_mat, LL, X, q, coef, E_vec, off, pc, wt, cluster, lib=None, pc_fwl=None, fwl=True):
     """Bell-McCaffrey cluster-robust CR2 sandwich variance ratio + Satterthwaite df + Smyth EB moderation.
 
     Uses the exact log-normal-Poisson Laplace score u_hat / phi (so homoscedastic log-normal nulls have R == 1.000
@@ -1170,12 +1246,18 @@ def _cluster_cr2_eb(C_mat, LL, X, q, coef, E_vec, off, pc, wt, cluster, lib=None
         off_c = None if off is None else np.ascontiguousarray(off, dtype=np.float64)
         pc_c = None if pc is None else np.ascontiguousarray(pc, dtype=np.float64)
         wt_c = None if wt is None else np.ascontiguousarray(wt, dtype=np.float64)
-        if isinstance(C_mat, _PairTable):
+        fwl_buf = np.ones(G, dtype=np.float64) if (fwl and not isinstance(C_mat, _PairTable)) else None
+        if isinstance(C_mat, Fits):
+            lib.law_final_cr2_c(C_mat.node, _ptr(LL_c), _ptr(cf_c), _ptr(E_c), _ptr(off_c), _ptr(wt_c), _ptr(R_g), _ptr(nu_g), _ptr(ok_u8), _ptr(fwl_buf))
+        elif isinstance(C_mat, _PairTable):
             lib.law_pair_cr2_c(D, G, p, q, C_mat.address, _ptr(C_mat.at), _ptr(LL_c), _ptr(X_c), _ptr(cf_c), _ptr(E_c), _ptr(R_g), _ptr(nu_g), _ptr(ok_u8))
         else:
             C_c = np.ascontiguousarray(C_mat, dtype=np.float64)
-            lib.law_cr2_c(D, G, p, q, _ptr(C_c), _ptr(LL_c), _ptr(X_c), _ptr(cf_c), _ptr(E_c), _ptr(off_c), _ptr(pc_c), _ptr(wt_c), _ptr(R_g), _ptr(nu_g), _ptr(ok_u8))
-        return _eb_cr2_scale(R_g, nu_g, ok_u8.astype(bool))
+            lib.law_cr2_c(D, G, p, q, _ptr(C_c), _ptr(LL_c), _ptr(X_c), _ptr(cf_c), _ptr(E_c), _ptr(off_c), _ptr(pc_c), _ptr(wt_c), _ptr(R_g), _ptr(nu_g), _ptr(ok_u8), _ptr(fwl_buf))
+        sc, df = _eb_cr2_scale(R_g, nu_g, ok_u8.astype(bool))
+        if fwl_buf is not None:
+            sc = np.clip(sc * fwl_buf, 1.0, 1e6)
+        return sc, df
 
     eta = LL[:, None] + X @ coef.T
     if off is not None:
@@ -1223,8 +1305,6 @@ def _cluster_cr2_eb(C_mat, LL, X, q, coef, E_vec, off, pc, wt, cluster, lib=None
         bx2 = np.sum(bx * bx, axis=2)
         ident_share = np.sum(np.where(one_m_h > 1e-4, bx2 * w, 0.0), axis=0) / np.maximum(v_mod, 1e-300)
         ok_g = valid_v & (ident_share > 0.85)
-        if not np.any(ok_g):
-            return np.ones(G), math.inf
         inv_sqrt = np.where(one_m_h > 1e-4, 1.0 / np.sqrt(np.maximum(one_m_h, 1e-4)), 0.0)
         v_cr2 = np.sum(bx2 * (s * s) * (inv_sqrt * inv_sqrt), axis=0)
         R_g = np.where(ok_g, v_cr2 / np.maximum(v_mod, 1e-300), 1.0)
@@ -1283,7 +1363,23 @@ def _cluster_cr2_eb(C_mat, LL, X, q, coef, E_vec, off, pc, wt, cluster, lib=None
         nu_cl = max(1.0, min(float(C_n - 1), (s1 * s1 / max(s2, 1e-300)) - 1.0)) if C_n > 2 else 1.0
         nu_g = np.full(G, nu_cl)
 
-    return _eb_cr2_scale(R_g, nu_g, ok_g)
+    sc, df = _eb_cr2_scale(R_g, nu_g, ok_g)
+    if fwl and not isinstance(C_mat, _PairTable):
+        fwl_sc = _fwl_replication_scale(LL, X, q, coef, E_vec, off, pc if pc_fwl is None else pc_fwl, wt, inv_cl, C_n)
+        sc = np.clip(sc * fwl_sc, 1.0, 1e6)
+    return sc, df
+
+def _short_half(level, b, median, lib):
+    """Order the coefficients once when every level is a scalar multiple."""
+    if b.shape[1] == 1 and lib is not None and np.isfinite(b).all() and np.isfinite(level).all():
+        x, values = np.ascontiguousarray(level[:, 0]), np.sort(b[:, 0])
+        n = len(values)
+        if n and math.isfinite(float(np.max(np.abs(x), initial=0.0)) * float(np.max(np.abs(values)))):
+            out = np.empty(len(x))
+            lib.law_contrast_order_c(n, n if n < 6 else n // 2 + 1, len(x), _ptr(values), _ptr(x), _ptr(out))
+            return out
+    return np.array([median(row) for row in (level @ b.T)])
+
 
 def fit_node(C, LL, X, q=1, *, keep=None, off=None, pc=None, wt=None, sizes=True, depth=None, delta=0.0, unit=None, samples=None, cluster=None, backend="auto"):
     """Fit one node. C: donors x genes counts, an array or `Counts` (every donor with exposure); keep: genes used, each of them seen (None: all); LL: log size of every donor;
@@ -1357,7 +1453,7 @@ def fit_node(C, LL, X, q=1, *, keep=None, off=None, pc=None, wt=None, sizes=True
         # Zero-constant dual-start [0.0, 50%-mass shortest-half(all genes)] selected by exact majority-null (pi[0] >= 0.5) log-likelihood:
         #   - On ISO-P0-01 tight minority DE modules, shortest-half wins by >1,000 nats (pigeonhole-immune to <50% DE hijack);
         #   - On sparse/thinning nulls (Kong 5x, few-molecule arms) & extreme cell-count imbalance (Wilk plasmablast), 0.0 wins cleanly with zero truncation bias!
-        m_sh = np.array([_shortest_half_mode(row) for row in (level @ coef[:, -q:].T)])[member.ravel()]
+        m_sh = _short_half(level, coef[:, -q:], _shortest_half_mode, lib)[member.ravel()]
         c_sh = np.linalg.lstsq(X1, m_sh, rcond=None)[0]
         small = 0.01 * math.sqrt(np.median(var))
         E_zero = np.maximum(E, np.maximum(var, 1e-2))
@@ -1381,7 +1477,8 @@ def fit_node(C, LL, X, q=1, *, keep=None, off=None, pc=None, wt=None, sizes=True
             coef[:, -q:] -= centre
             if step and np.max(np.abs(centre)) < small:
                 break
-            centre = _zero(*fits.scores(E), E_zero, s2, lib)
+            score = (sb0, sv0, sf0) if not step and not centre.any() else fits.scores(E)
+            centre = _zero(*score, E_zero, s2, lib)
             centre /= max(1.0, np.max(np.abs(X1 @ centre)))  # no donor by more than one log unit at a time: scores are straight lines, rates are not
     # log rate of a gene in a typical donor
     typical = C.typical(coef, X) if isinstance(C, _PairTable) else coef @ X.mean(axis=0) if wt is None else np.einsum("gi,ig->g", coef, (X.T @ wt)[:, at]) / wt.sum(axis=0)[at]
@@ -1399,18 +1496,28 @@ def fit_node(C, LL, X, q=1, *, keep=None, off=None, pc=None, wt=None, sizes=True
         F = np.linalg.inv(np.einsum("di,dg,dj->gij", X, w, X) + 1e-10 * np.eye(p))
         d = np.einsum("gij,gj->gi", F, np.einsum("di,dg->gi", X, w * (depth[:, at] if depth.ndim == 2 else depth[:, None])))[:, -q:]
         v = np.ascontiguousarray(v + (var * np.einsum("gi,gi->g", d, np.linalg.solve(F[:, -q:, -q:], d[:, :, None])[:, :, 0]) / 3.0)[:, None])
-    fits.close()
+    recycle = isinstance(fits, Fits) and cluster is None and pc is not None and not isinstance(C, _PairTable)
+    if not recycle:
+        fits.close()
     post_w = np.exp(A - A.max(axis=1, keepdims=True)) * rho
     post_w /= np.maximum(post_w.sum(axis=1, keepdims=True), 1e-300)
     E_post = (post_w * np.exp(x)).sum(axis=1)
-    pc_at = None if pc is None else (np.log1p(np.outer(pc[0], pc[1][at])) if isinstance(pc, tuple) else pc[:, at])
+    if recycle:
+        cal_counts, pc_at = fits, fits.final_rows(pc, at)
+    else:
+        pc_at = None if pc is None else (np.log1p(np.outer(pc[0], pc[1][at])) if isinstance(pc, tuple) else pc[:, at])
+        cal_counts = C if isinstance(C, _PairTable) else C.take(at).dense()
+    pc_fwl = None if (not recycle or pc is None) else ((pc[0], pc[1][at]) if isinstance(pc, tuple) else pc[:, at])
     cr2_scale, cr2_df = _cluster_cr2_eb(
-        C if isinstance(C, _PairTable) else C.take(at).dense(), LL, X, q, coef, E_post,
+        cal_counts, LL, X, q, coef, E_post,
         None if off is None else off[:, at],
         pc_at,
         None if wt is None else wt[:, at],
-        cluster, lib=lib,
+        cluster, lib=lib, pc_fwl=pc_fwl, fwl=sizes,
     )
+    if recycle:
+        fits.close()
+        del pc_at
     v_cal = np.ascontiguousarray(v * cr2_scale[:, None])
     pi, ll = _effects(A, bt, v_cal, x, rho, s2, q, lib)
     ref_tail = noise_tail(q, ZFINE)
@@ -1795,6 +1902,9 @@ def copies_per_molecule(st, k, lib=None):
     2. Otherwise (non-integer counts or synthetic sufficient-stat dicts without cell-level PGF): falls back strictly
        to each donor's OWN low-mean Fano intercept `_begin(F_d, x_d, B_d)` (still zero cross-arm psi_g pooling!).
     """
+    _cc = st.get("_cpm_cache")
+    if _cc is not None and int(k) in _cc:
+        return _cc[int(k)].copy()
     out, on = np.ones(len(st["L"][k])), np.flatnonzero(np.asarray(st["full"][k]) >= 2)
     if st["squares"] is None or on.size == 0:
         return out
@@ -1855,20 +1965,25 @@ def copies_per_molecule(st, k, lib=None):
     if not check_d:
         return _even(out)
     cap_set = set(capped)
-    S, Z = Counts(st["C"][k], check_d).dense(), _cells(st, k, check_d)
-    T_mat, b_mat = _left(S, y2[check_d], yl[check_d], Z)
-    q_mat = Z[:, 7:8] / np.maximum(1.0 - Z[:, 8:], 1e-300) * np.maximum(S * S - y2[check_d], 0.0)
+    counts, Z = Counts(C, check_d), _cells(st, k, check_d)
     if lib is not None:
-        b_c = np.ascontiguousarray(b_mat, dtype=np.float64)
-        t_c = np.ascontiguousarray(T_mat, dtype=np.float64)
-        q_c = np.ascontiguousarray(q_mat, dtype=np.float64)
-        n_c = np.ascontiguousarray(Z[:, 1], dtype=np.float64)
-        k_c = np.ones(len(check_d), dtype=np.float64)
-        lib.law_per_donor_begin_c(len(check_d), b_c.shape[1], _ptr(b_c), _ptr(t_c), _ptr(q_c), _ptr(n_c), _ptr(k_c))
+        y2_c, yl_c = (np.ascontiguousarray(a, dtype=np.float64) for a in (y2, yl))
+        if y2_c.shape != counts.source.shape or yl_c.shape != counts.source.shape:
+            raise ValueError("Count and moment arrays must have the same donor and gene dimensions.")
+        k_c = np.empty(len(check_d), dtype=np.float64)
+        lib.law_per_donor_scan_c(*counts.shape, counts.source.ctypes.data_as(ctypes.c_void_p), counts.source.itemsize,
+                                 _ptr(counts.rows), _ptr(y2_c), _ptr(yl_c), _ptr(Z), _ptr(k_c))
         for idx_d, d in enumerate(check_d):
+            if not np.isfinite(k_c[idx_d]):
+                if d not in cap_set:
+                    out[d] = 1.0
+                continue
             b_val = max(float(k_c[idx_d]), 1.0)
             out[d] = min(out[d], b_val) if d in cap_set else b_val
     else:
+        S = counts.dense()
+        T_mat, b_mat = _left(S, y2[check_d], yl[check_d], Z)
+        q_mat = Z[:, 7:8] / np.maximum(1.0 - Z[:, 8:], 1e-300) * np.maximum(S * S - y2[check_d], 0.0)
         for idx_d, d in enumerate(check_d):
             Bd, Td, Qd = b_mat[idx_d], T_mat[idx_d], q_mat[idx_d]
             seen = np.flatnonzero((Bd > 1e-9 * np.max(Bd, initial=0.0)) & (Qd > 0.0))
@@ -1880,7 +1995,9 @@ def copies_per_molecule(st, k, lib=None):
                 out[d] = min(out[d], b_val) if d in cap_set else b_val
             elif d not in cap_set:
                 out[d] = 1.0
-    return _even(out)
+    res_c = _even(out)
+    st.setdefault("_cpm_cache", {})[int(k)] = res_c
+    return res_c.copy()
 
 def _exposed(st, k, rows, genes, off, wt, copies, lib, brief=False):
     """Molecules of the given donors and genes in one state, sizes, log exposures relative to them, variance added within donors (left out if brief), weights.
@@ -2002,6 +2119,17 @@ def _relative(w):
     top = w.max(axis=0)
     w = w / np.where(top > 0, top, 1.0)
     return w / np.maximum(w.sum(axis=0) / np.maximum((w > 0).sum(axis=0), 1), 1e-300)
+
+
+def _either(p, asked):
+    """Exact unit-weight Cauchy combination across questions (state-level omnibus & standardized global mean)."""
+    p = np.clip(np.asarray(p, dtype=np.float64), 1e-300, 1.0)
+    w = np.asarray(asked, dtype=np.float64)
+    w = w / np.maximum(w.sum(axis=0, keepdims=True), 1e-300)
+    says = np.where(p < 1e-8, 1.0 / (np.pi * p), np.tan((0.5 - np.clip(p, 1e-8, 1.0 - 1e-12)) * np.pi))
+    t = np.sum(w * says, axis=0)
+    one = np.where(t > 1e7, 1.0 / (np.pi * np.maximum(t, 1.0)), 0.5 - np.arctan(t) / np.pi)
+    return np.where(asked.sum(axis=0) > 1, one, np.min(np.where(asked, p, 1.0), axis=0))
 
 
 def infer(st, states, X0, X1, *, block=None, off=None, wt=None, delta=0.0, cells=None, spread=False, backend="auto"):
@@ -2178,14 +2306,35 @@ def infer(st, states, X0, X1, *, block=None, off=None, wt=None, delta=0.0, cells
             node = fit(kind, lambda brief=False: values, X, dims, back, seen, unit)
             if node is not None:
                 average.append(node)
+    gene["pval_level"] = gene["pval"].copy()
     if average:
-        gene["pval_global"] = gene["pval"].copy() if average is nodes else pvalues(average)[1]
+        if average is nodes:
+            gene["pval_global"] = gene["pval"].copy()
+        else:
+            p_g = pvalues(average)[1]
+            gene["pval_global"] = p_g
+            ok_l = np.zeros(G, dtype=bool)
+            for n in nodes:
+                ok_l[n["genes"]] = True
+            ok_g = np.zeros(G, dtype=bool)
+            for n in average:
+                ok_g[n["genes"]] = True
+            both = ok_l | ok_g
+            if both.any():
+                gene["pval"][both] = _either(
+                    np.vstack([gene["pval_level"][both], p_g[both]]),
+                    np.vstack([ok_l[both], ok_g[both]]),
+                )
         if q == 1:
             ok, *v = effect(average)
             for name, a in zip(("log2fc", "shrunk", "se", "lfsr"), v):
                 gene[name][ok] = a[ok]
     else:
         gene["pval_global"] = gene["pval"].copy()
+    if st.get("squares") is not None and hasattr(st["squares"], "_reuse_buf"):
+        st["squares"]._reuse_buf = None
+        st["squares"].out = None
+        st["squares"].first = -1
     for n in nodes + average:  # what only the p-values need
         for name in ("E", "lP", "rE", "residual", "again"):
             n.pop(name, None)

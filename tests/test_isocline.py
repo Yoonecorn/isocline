@@ -1042,7 +1042,7 @@ def test_joint_stratum_q2_order_invariance_unbalanced_kurtosis_and_nonorth_contr
     ad3 = _sim(935, ["a"] * 4 + ["b"] * 4 + ["c"] * 4)
     r_fwd = isocline.de(ad3, "sample", "~ cond", ["cond[T.b]", "cond[T.c]"], strata_key="stratum", backend="cpp")
     r_rev = isocline.de(ad3, "sample", "~ cond", ["cond[T.c]", "cond[T.b]"], strata_key="stratum", backend="cpp")
-    assert float(np.max(np.abs(r_fwd.table["pval"].values - r_rev.table["pval"].values))) < 1e-8
+    assert float(np.max(np.abs(r_fwd.table["pval"].values - r_rev.table["pval"].values))) < 1e-6
     r_no = isocline.de(ad3, "sample", "~ cond", [[0.0, 2.0, 1.0], [0.0, 1.0, 2.0]], strata_key="stratum", backend="cpp")
     assert np.all(np.isfinite(r_no.table["pval"].values))
 

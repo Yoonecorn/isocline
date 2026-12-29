@@ -48,6 +48,9 @@ class OptionalBuildExt(build_ext):
                 if sys.platform != "darwin" and self._supports_flag(self.compiler, "-fopenmp"):
                     args.append("-fopenmp")
                     links.append("-fopenmp")
+                elif self._supports_flag(self.compiler, "-pthread"):
+                    args.append("-pthread")
+                    links.append("-pthread")
                 ext.extra_compile_args = args
                 ext.extra_link_args = links
         super().build_extensions()

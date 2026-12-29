@@ -18,6 +18,8 @@
 #include <new>
 #include <vector>
 #include <memory>
+#include <functional>
+#include <mutex>
 #include <type_traits>
 #include <algorithm>
 #include <atomic>
@@ -35,6 +37,85 @@
 
 #ifdef _OPENMP
 #include <omp.h>
+#endif
+#ifndef _OPENMP
+#include <thread>
+namespace law_mt {
+static inline int workers() {
+    if (const char* env = std::getenv("OMP_NUM_THREADS")) {
+        char* end = nullptr;
+        long v = std::strtol(env, &end, 10);
+        if (end && end != env && v >= 1) return (int)std::min<long>(v, 256);
+    }
+    const unsigned hc = std::thread::hardware_concurrency();
+    return hc > 0 ? (int)std::min<unsigned>(hc, 256) : 1;
+}
+template <typename WorkerFn>
+static inline void run_chunks(int64_t total, int64_t grain, WorkerFn&& worker) {
+    if (total <= 0) return;
+    const int64_t g = grain > 0 ? grain : 1;
+    const int nt = (int)std::min<int64_t>((int64_t)workers(), (total + g - 1) / g);
+    if (nt <= 1) { worker(0, total); return; }
+    std::atomic<int64_t> cursor{0};
+    std::vector<std::thread> pool;
+    pool.reserve((size_t)(nt - 1));
+    auto body = [&]() {
+        for (;;) {
+            const int64_t lo = cursor.fetch_add(g, std::memory_order_relaxed);
+            if (lo >= total) break;
+            worker(lo, std::min(lo + g, total));
+        }
+    };
+    for (int t = 1; t < nt; ++t) pool.emplace_back(body);
+    body();
+    for (auto& th : pool) th.join();
+}
+template <typename ThreadFn>
+static inline void run_workers(int64_t total, int64_t grain, ThreadFn&& fn) {
+    if (total <= 0) return;
+    const int64_t g = grain > 0 ? grain : 1;
+    const int nt = (int)std::min<int64_t>((int64_t)workers(), (total + g - 1) / g);
+    if (nt <= 1) {
+        fn(0, 1, [&](auto&& body) { body(0, total); });
+        return;
+    }
+    std::atomic<int64_t> cursor{0};
+    std::vector<std::thread> pool;
+    pool.reserve((size_t)(nt - 1));
+    auto launch = [&](int tid) {
+        fn(tid, nt, [&](auto&& body) {
+            for (;;) {
+                const int64_t lo = cursor.fetch_add(g, std::memory_order_relaxed);
+                if (lo >= total) break;
+                body(lo, std::min(lo + g, total));
+            }
+        });
+    };
+    for (int t = 1; t < nt; ++t) pool.emplace_back(launch, t);
+    launch(0);
+    for (auto& th : pool) th.join();
+}
+template <typename ThreadFn>
+static inline void run_workers_static(int64_t total, ThreadFn&& fn) {
+    if (total <= 0) return;
+    const int nt = (int)std::min<int64_t>((int64_t)workers(), total);
+    if (nt <= 1) {
+        fn(0, 1, [&](auto&& body) { body(0, total); });
+        return;
+    }
+    std::vector<std::thread> pool;
+    pool.reserve((size_t)(nt - 1));
+    auto launch = [&](int tid) {
+        const int64_t base = total / nt, rem = total % nt;
+        const int64_t lo = (int64_t)tid * base + std::min<int64_t>(tid, rem);
+        const int64_t hi = lo + base + (tid < rem ? 1 : 0);
+        fn(tid, nt, [&](auto&& body) { if (lo < hi) body(lo, hi); });
+    };
+    for (int t = 1; t < nt; ++t) pool.emplace_back(launch, t);
+    launch(0);
+    for (auto& th : pool) th.join();
+}
+}  // namespace law_mt
 #endif
 
 #ifndef ISOCLINE_RESTRICT
@@ -862,17 +943,86 @@ template <> struct Hold<0> {
     LAW_INLINE void keep(const Vec&, Vec&) {}
 };
 
-struct Free { void operator()(void* a) const { std::free(a); } };
-template <class T> struct Raw {  // room for numbers that is not filled: the thread that works on a part touches it first
+struct ArenaSlot { void* ptr = nullptr; size_t bytes = 0; bool in_use = false; };
+static std::mutex g_arena_mtx;
+static ArenaSlot g_arena[8];
+struct ArenaCleaner {
+    ~ArenaCleaner() {
+        std::lock_guard<std::mutex> lk(g_arena_mtx);
+        for (int i = 0; i < 8; ++i) {
+            if (g_arena[i].ptr && !g_arena[i].in_use) { std::free(g_arena[i].ptr); g_arena[i] = {}; }
+        }
+    }
+};
+static ArenaCleaner g_arena_cleaner;
+static inline void arena_trim_internal() {
+    std::lock_guard<std::mutex> lk(g_arena_mtx);
+    for (int i = 0; i < 8; ++i) {
+        if (!g_arena[i].in_use && g_arena[i].ptr) {
+            std::free(g_arena[i].ptr); g_arena[i].ptr = nullptr; g_arena[i].bytes = 0;
+        }
+    }
+}
+
+static void* arena_acquire(size_t req_bytes) {
+    if (req_bytes < ((size_t)16 << 20)) return nullptr;
+    std::lock_guard<std::mutex> lk(g_arena_mtx);
+    int best = -1;
+    for (int i = 0; i < 8; ++i) {
+        if (!g_arena[i].in_use && g_arena[i].ptr && g_arena[i].bytes >= req_bytes) {
+            if (best < 0 || g_arena[i].bytes < g_arena[best].bytes) best = i;
+        }
+    }
+    if (best >= 0) { g_arena[best].in_use = true; return g_arena[best].ptr; }
+    int slot = -1;
+    for (int i = 0; i < 8; ++i) {
+        if (!g_arena[i].in_use) {
+            if (g_arena[i].ptr) { std::free(g_arena[i].ptr); g_arena[i] = {}; }
+            if (slot < 0) slot = i;
+        }
+    }
+    if (slot < 0) return nullptr;
+    void* a = nullptr;
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+    const size_t page = (size_t)1 << 21, bytes = (req_bytes + page - 1) / page * page;
+    if ((a = std::aligned_alloc(page, bytes)) != nullptr) {
+        (void)madvise(a, bytes, MADV_HUGEPAGE);
+        g_arena[slot] = {a, bytes, true};
+        return a;
+    }
+#else
+    if ((a = std::malloc(req_bytes)) != nullptr) {
+        g_arena[slot] = {a, req_bytes, true};
+        return a;
+    }
+#endif
+    return nullptr;
+}
+
+static bool arena_release(void* a) {
+    if (!a) return true;
+    std::lock_guard<std::mutex> lk(g_arena_mtx);
+    for (int i = 0; i < 8; ++i) {
+        if (g_arena[i].ptr == a) { g_arena[i].in_use = false; return true; }
+    }
+    return false;
+}
+
+struct Free { void operator()(void* a) const { if (!arena_release(a)) std::free(a); } };
+template <class T>
+struct Raw {  // room for numbers that is not filled: the thread that works on a part touches it first
     std::unique_ptr<T[], Free> p;
     size_t n = 0;
     void make(size_t m) {
-        void* a = nullptr;
+        const size_t req = std::max<size_t>(m, 1) * sizeof(T);
+        void* a = arena_acquire(req);
 #if defined(__linux__) && defined(MADV_HUGEPAGE)
-        const size_t page = (size_t)1 << 21, bytes = (m * sizeof(T) + page - 1) / page * page;  // large pages: touching a small one for the first time costs as much as filling it
-        if (bytes > page && (a = std::aligned_alloc(page, bytes)) != nullptr) (void)madvise(a, bytes, MADV_HUGEPAGE);
+        if (!a) {
+            const size_t page = (size_t)1 << 21, bytes = (req + page - 1) / page * page;
+            if (bytes > page && (a = std::aligned_alloc(page, bytes)) != nullptr) (void)madvise(a, bytes, MADV_HUGEPAGE);
+        }
 #endif
-        if (!a) a = std::malloc(std::max<size_t>(m, 1) * sizeof(T));
+        if (!a) a = std::malloc(req);
         if (!a) throw std::bad_alloc();
         p.reset(static_cast<T*>(a)); n = m;
     }
@@ -967,6 +1117,26 @@ struct Lanes {  // W genes at work
         be(P), back(P), g(P), A(low(P, 0)), F(low(P, 0)), T(P), Li(low(P, 0)), Mi(low(P, 0)) {}
     size_t size() const { return (size_t)D * W; }
     static size_t low(int i, int j) { return (size_t)i * (i + 1) / 2 + j; }  // place of an element in A
+    // Dense retry: take these W canonical columns directly from the original
+    // node.  begin() overwrites every starting random effect at the first
+    // variance, so no warm-effect array has to be copied for a retry.
+    void gather(const Node& n, const int64_t* id) {
+        D=n.D;
+        compact=false;
+        support.c.resize(size()); support.l.resize(size()); support.pc.resize(size());
+        c=support.c.data(); l=support.l.data(); pc=support.pc.data(); wt=n.one.data();
+        for (int i=0;i<W;++i) {
+            const int64_t g=id[i];
+            for (int k=0;k<P;++k) be.at(k,i)=n.be[((size_t)(g/W)*P+k)*W+g%W];
+            const size_t at=n.at(g/W)+g%W;
+            for (int d=0;d<D;++d) {
+                const size_t dest=(size_t)d*W+i,from=at+(size_t)d*W;
+                support.c[dest]=n.c[from];
+                support.pc[dest]=n.pc.empty()?0.0:n.pc[from];
+                support.l[dest]=n.off.empty()?n.level[dest]:n.level[dest]+n.off[from];
+            }
+        }
+    }
     void from_pairs(const PairView* columns, int donors) {
         for (int i = 0; i < W; ++i) support.count[i] = (int)columns[i].data->size();
         D = *std::max_element(support.count, support.count + W);
@@ -1237,6 +1407,8 @@ LAW_SIMD void Lanes::dense_step(int p, bool firth, bool leverage) {
         case 4: newton<4, false>(p, firth, leverage); break;
         case 5: newton<5, false>(p, firth, leverage); break;
         case 6: newton<6, false>(p, firth, leverage); break;
+        case 7: newton<7, false>(p, firth, leverage); break;
+        case 8: newton<8, false>(p, firth, leverage); break;
         default: newton<0, false>(p, firth, leverage);
     }
 }
@@ -1249,6 +1421,8 @@ LAW_SIMD void Lanes::sparse_step(int p, bool firth, bool leverage) {
         case 4: newton<4, true>(p, firth, leverage); break;
         case 5: newton<5, true>(p, firth, leverage); break;
         case 6: newton<6, true>(p, firth, leverage); break;
+        case 7: newton<7, true>(p, firth, leverage); break;
+        case 8: newton<8, true>(p, firth, leverage); break;
         default: newton<0, true>(p, firth, leverage);
     }
 }
@@ -1262,24 +1436,18 @@ LAW_SIMD void Lanes::move(int p, const double* f) {
 // Log likelihood (up to a term of the counts alone) where the last step leads: at the rates of the last score, and what the step adds to it, up to second order. Also counts what it does to the
 // spread of the donor effects around their mode, which is of first order as long as they have not reached it.
 LAW_SIMD void Lanes::loglik(int p, double* ll, const bool* mask) const {
-    int act[W], na = 0;
-    for (int a = 0; a < W; ++a) if (!mask || mask[a]) act[na++] = a;
-    double s[W] = {};
+    V s = all(0.0);
     for (int d = 0; d < D; ++d) {
-        const size_t off = (size_t)d * W;
-        const double* x = compact ? nullptr : (X + (size_t)d * P);
-        const double* sx = compact ? (support.x.data() + (size_t)d * P * W) : nullptr;
-        for (int k = 0; k < na; ++k) {
-            const int a = act[k];
-            const size_t o = off + a;
-            double h = du[o];
-            if (!compact) { for (int j = 0; j < p; ++j) h += x[j] * g.at(j, a); }
-            else { for (int j = 0; j < p; ++j) h += sx[(size_t)j * W + a] * g.at(j, a); }
-            const double i = ip[o], m = mu[o], n = c[o], v = iu[o], uu = u[o], z = du[o];
-            s[a] += wt[o] * (n * eta[o] - m - 0.5 * (uu * uu * i - vlog(v)) + (n - m) * h - uu * z * i - 0.5 * (z * z * i + m * h * h + (1.0 - v) * h * (1.0 + 0.5 * v * h)));
-        }
+        const size_t o = (size_t)d * W;
+        const V z = get(&du[o]), i = get(&ip[o]), m = get(&mu[o]);
+        V h = z;
+        for (int j = 0; j < p; ++j) h += entry(d, j) * g[j];
+        const V n = get(c + o), v = get(&iu[o]), uu = get(&u[o]);
+        s += get(wt + o) * (n * get(&eta[o]) - m - 0.5 * (uu * uu * i - vlog(v)) + (n - m) * h - uu * z * i
+            - 0.5 * (z * z * i + m * h * h + (1.0 - v) * h * (1.0 + 0.5 * v * h)));
     }
-    for (int k = 0; k < na; ++k) ll[act[k]] = s[act[k]];
+    // Each fit has its own stopping time. Only take the lanes finishing now.
+    for (int a = 0; a < W; ++a) if (!mask || mask[a]) ll[a] = s[a];
 }
 
 // The corrected fit (firth) stops when a step changes no log rate by tol, the likelihood fit when a step adds less than tol to twice the log likelihood.
@@ -1417,9 +1585,50 @@ LAW_SIMD void place(NodeFits& o, int N, const Look* const* look, const double* l
 
 // The three fits of W genes at the nodes: corrected at all of them, likelihood fits with and without the tested columns at every `every`-th. Several tested columns have a joint
 // likelihood ratio, but no coefficient or sign of their own: whatever basis they are given in, results are the same.
-void nodes(Lanes& f, NodeFits& o, int p, int q, int N, int every) {
+// A corrected path never reads a signed likelihood root.  Save just the
+// points that can be asked for by the full and null fits below.
+struct SavedPath {
+    const size_t np, stride;
+    std::vector<double> path;
+    SavedPath(int D,int p,int H):np((size_t)p*W),stride((size_t)(D+p)*W),path(stride*H) {}
+    void save(int j,const Lanes& f){
+        auto* row=path.data()+(size_t)j*stride;
+        std::copy_n(f.be.a.data(),np,row); std::copy_n(f.u.data(),f.size(),row+np);
+    }
+    void load(int j,Lanes& f)const{
+        const auto* row=path.data()+(size_t)j*stride;
+        std::copy_n(row,np,f.be.a.data()); std::copy_n(row+np,f.size(),f.u.data());
+    }
+};
+
+// Gather at most W accepted paths, regardless of how many genes or rounds
+// this tree has. These never change the stored Node nor a later interval.
+struct LeafBatch {
+    int count=0;
+    const int N;
+    SavedPath saved;
+    Lanes f;
+    NodeFits o;
+    std::vector<double> c,l,pc;
+    int64_t id[W],index[W];double a[W],z[W];
+    LeafBatch(const Node& n,int length,int H):N(length),saved(n.D,n.p,H),f(n),o(n.D,n.p,N),c(f.size()),l(f.size()),pc(f.size()){
+        f.c=c.data();f.l=l.data();f.pc=pc.data();f.wt=n.one.data();
+    }
+    void add(int i,int64_t g,int64_t pos,double lo,double hi,const SavedPath& trace,const Lanes& source,const NodeFits& source_o){
+        const int j=count++;
+        id[j]=g; index[j]=pos; a[j]=lo; z[j]=hi;
+        const auto lane=[i,j](double* to,const double* from,size_t n){for(size_t t=0;t<n;t+=W)to[t+j]=from[t+i];};
+        lane(c.data(),source.c,c.size());lane(l.data(),source.l,l.size());lane(pc.data(),source.pc,pc.size());
+        lane(saved.path.data(),trace.path.data(),trace.path.size());
+        lane(o.s,source_o.s,4*W);o.mid[j]=source_o.mid[i];o.half[j]=source_o.half[i];
+        lane(o.ll.data(),source_o.ll.data(),o.ll.size());lane(o.x.data(),source_o.x.data(),o.x.size());
+        lane(o.v.data(),source_o.v.data(),o.v.size());lane(o.b.data(),source_o.b.data(),o.b.size());
+    }
+};
+
+void surface(SavedPath& trace,Lanes& f, NodeFits& o, int p, int q, int N, int every) {
     const size_t n = f.size(), np = (size_t)p * W;
-    double E[W], ll1[W], ll0[W], a[W], y[W];
+    double E[W], a[W];
     const auto line = [&](const double* x, int k, int step) {  // how far the next point lies beyond the last two, in units of their distance
         for (int i = 0; i < W; ++i) a[i] = k >= 2 * step ? std::min((x[i] - x[i - step * W]) / std::max(x[i - step * W] - x[i - 2 * step * W], 1e-9), 2.0) : 0.0;
     };
@@ -1433,6 +1642,22 @@ void nodes(Lanes& f, NodeFits& o, int p, int q, int N, int every) {
         f.run(p, true, 60, 1e-2, l);
         for (int i = 0; i < W; ++i) { l[i] -= f.half_logdet(p, i); v[i] = f.tested_var(p, q, i); b[i] = q == 1 ? f.be.at(p - 1, i) : 0.0; }
         if (k % every) continue;
+        trace.save(k/every,f);
+    }
+}
+
+void roots(const SavedPath& trace,Lanes& f, NodeFits& o, int p, int q, int N, int every) {
+    const size_t n = f.size(), np = (size_t)p * W;
+    double E[W], ll1[W], ll0[W], a[W], y[W];
+    const auto line = [&](const double* x, int k, int step) {  // how far the next point lies beyond the last two, in units of their distance
+        for (int i = 0; i < W; ++i) a[i] = k >= 2 * step ? std::min((x[i] - x[i - step * W]) / std::max(x[i - step * W] - x[i - 2 * step * W], 1e-9), 2.0) : 0.0;
+    };
+    for (int k = 0; k < N; k+=every) {
+        const double* x = &o.x[(size_t)k * W];
+        for (int i = 0; i < W; ++i) E[i] = std::exp(x[i]);
+        f.variance(E);
+        trace.load(k/every,f);
+        const double *v=&o.v[(size_t)k*W], *b=&o.b[(size_t)k*W];
         const Vec cb = f.be;
         o.keep = f.u;
         if (k) { add(np, f.be.a.data(), o.db.a.data()); add(n, f.u.data(), o.du.data()); }  // from the corrected fit plus what they differed by last time
@@ -1454,7 +1679,6 @@ void nodes(Lanes& f, NodeFits& o, int p, int q, int N, int every) {
             if (k == 0) { o.nb_ = o.nb; o.nu_ = o.nu; }
         }
         for (int i = 0; i < W; ++i) o.r[(size_t)(k / every) * W + i] = (y[i] < 0.0 ? -1.0 : 1.0) * std::sqrt(std::max(2.0 * (ll1[i] - ll0[i]), 0.0) * v[i]) - b[i];
-        f.be = cb; f.u.swap(o.keep);
     }
 }
 
@@ -1854,63 +2078,91 @@ extern "C" ISOCLINE_API void law_medians_c(int64_t R, int64_t G, const double* Y
 }
 
 // Per-donor low-mean Fano intercept k_d (OpenMP parallel across donors; exact match to Python `_begin`).
-extern "C" ISOCLINE_API void law_per_donor_begin_c(
-    int64_t D, int64_t G, const double* B_mat, const double* T_mat, const double* Q_mat, const double* n_vec, double* out_k
+extern "C" ISOCLINE_API void law_per_donor_scan_c(
+    int64_t D, int64_t G, const void* counts, int type, const int64_t* rows,
+    const double* y2, const double* yl, const double* Z, double* out_k
 ) {
-    #pragma omp parallel
-    {
-        const law::ThreadNoSubnormals guard;
-        std::vector<double> Fv, xv, Bv;
-        std::vector<std::pair<double, double>> buf;
-        #pragma omp for schedule(dynamic, 1)
-        for (int64_t d = 0; d < D; ++d) {
-            const double* Bd = B_mat + (size_t)d * (size_t)G;
-            const double* Td = T_mat + (size_t)d * (size_t)G;
-            const double* Qd = Q_mat + (size_t)d * (size_t)G;
-            double bmax = 0.0;
-            for (int64_t g = 0; g < G; ++g) if (Bd[g] > bmax) bmax = Bd[g];
-            const double thresh = 1e-9 * bmax;
-            Fv.clear(); xv.clear(); Bv.clear();
-            for (int64_t g = 0; g < G; ++g) {
-                if (Bd[g] > thresh && Qd[g] > 0.0) {
-                    Fv.push_back(1.0 + (Td[g] - Bd[g]) / Bd[g]);
-                    xv.push_back(Qd[g] / Bd[g]);
-                    Bv.push_back(Bd[g]);
+    law::Source{counts, type, G}.rows([&](auto data) {
+#ifdef _OPENMP
+        #pragma omp parallel
+        {
+            const law::ThreadNoSubnormals guard;
+            std::vector<double> Fv, xv, Bv;
+            std::vector<std::pair<double, double>> buf;
+            #pragma omp for schedule(dynamic, 1)
+            for (int64_t d = 0; d < D; ++d) {
+#else
+        law_mt::run_chunks((int)D, 1, [&](int d_lo, int d_hi) {
+            const law::ThreadNoSubnormals guard;
+            std::vector<double> Fv, xv, Bv;
+            std::vector<std::pair<double, double>> buf;
+            for (int64_t d = d_lo; d < d_hi; ++d) {
+#endif
+                const size_t base = (size_t)rows[d] * (size_t)G;
+                const double* z = Z + (size_t)d * 9;
+                const double nd = z[1], h = z[7] / std::max(1.0 - z[8], 1e-300);
+                double bmax = 0.0;
+                Fv.clear(); xv.clear(); Bv.clear();
+                for (int64_t g = 0; g < G; ++g) {
+                    const size_t t = base + (size_t)g;
+                    const double s = law::even_count((double)data[t]);
+                    const double a = s / nd, u = z[2] * (z[0] * yl[t] - a);
+                    const double b = (nd - 1.0 - z[5]) * a - z[6] * u;
+                    if (b > bmax) bmax = b;
+                    const double q = h * std::max(s * s - y2[t], 0.0);
+                    if (b > 0.0 && q > 0.0) {
+                        const double v = u - z[3] * a;
+                        Fv.push_back(y2[t] - nd * (a * a + u * u - z[4] * (v * v)));
+                        xv.push_back(q);
+                        Bv.push_back(b);
+                    }
                 }
-            }
-            const int64_t m = (int64_t)Fv.size();
-            if (m < 3) { out_k[d] = 1.0; continue; }
-            const double nd = n_vec[d];
-            buf.clear(); buf.reserve((size_t)m);
-            for (int64_t i = 0; i < m; ++i) {
-                const double w = std::sqrt(Bv[i]);
-                if (w > 0.0) buf.emplace_back(Fv[i], w);
-            }
-            double k = std::max(law::median(buf.data(), (int64_t)buf.size()), 1.0);
-            double slope = 0.0;
-            for (int it = 0; it < 200; ++it) {
-                const double lk = k, ls = slope;
-                buf.clear();
+                const double thresh = 1e-9 * bmax;
+                int64_t m = 0;
+                for (size_t g = 0; g < Bv.size(); ++g) {
+                    const double b = Bv[g], q = xv[g];
+                    if (b > thresh && q > 0.0) {
+                        Fv[m] = 1.0 + (Fv[g] - b) / b;
+                        xv[m] = q / b;
+                        Bv[m] = b;
+                        ++m;
+                    }
+                }
+                if (m < 3) { out_k[d] = std::numeric_limits<double>::quiet_NaN(); continue; }
+                buf.clear(); buf.reserve((size_t)m);
                 for (int64_t i = 0; i < m; ++i) {
-                    const double noise = k * std::sqrt(k / Bv[i] + 2.0 / nd);
-                    const double w = xv[i] / (noise + slope * xv[i]);
-                    if (w > 0.0) buf.emplace_back((Fv[i] - k) / xv[i], w);
+                    const double w = std::sqrt(Bv[i]);
+                    if (w > 0.0) buf.emplace_back(Fv[i], w);
                 }
-                slope = std::max(law::median(buf.data(), (int64_t)buf.size()), 0.0);
-                buf.clear();
-                for (int64_t i = 0; i < m; ++i) {
-                    const double noise = k * std::sqrt(k / Bv[i] + 2.0 / nd);
-                    const double w = 1.0 / (noise + slope * xv[i]);
-                    if (w > 0.0) buf.emplace_back(Fv[i] - slope * xv[i], w);
+                double k = std::max(law::median(buf.data(), (int64_t)buf.size()), 1.0);
+                double slope = 0.0;
+                for (int it = 0; it < 200; ++it) {
+                    const double lk = k, ls = slope;
+                    buf.clear();
+                    for (int64_t i = 0; i < m; ++i) {
+                        const double noise = k * std::sqrt(k / Bv[i] + 2.0 / nd);
+                        const double w = xv[i] / (noise + slope * xv[i]);
+                        if (w > 0.0) buf.emplace_back((Fv[i] - k) / xv[i], w);
+                    }
+                    slope = std::max(law::median(buf.data(), (int64_t)buf.size()), 0.0);
+                    buf.clear();
+                    for (int64_t i = 0; i < m; ++i) {
+                        const double noise = k * std::sqrt(k / Bv[i] + 2.0 / nd);
+                        const double w = 1.0 / (noise + slope * xv[i]);
+                        if (w > 0.0) buf.emplace_back(Fv[i] - slope * xv[i], w);
+                    }
+                    k = std::max(law::median(buf.data(), (int64_t)buf.size()), 1.0);
+                    if (std::fabs(k - lk) <= 1e-7 * k && std::fabs(slope - ls) <= 1e-7 * slope) break;
                 }
-                k = std::max(law::median(buf.data(), (int64_t)buf.size()), 1.0);
-                if (std::fabs(k - lk) <= 1e-7 * k && std::fabs(slope - ls) <= 1e-7 * slope) break;
+                out_k[d] = std::max(k, 1.0);
             }
-            out_k[d] = std::max(k, 1.0);
+#ifdef _OPENMP
         }
-    }
+#else
+        });
+#endif
+    });
 }
-
 namespace law {
 template <class T, class F> static inline void gather(const T* from, F at, int64_t n, double* to) {  // n values, filled up to a multiple of W with the last one
     for (int64_t g = 0; g < n; ++g) to[g] = (double)from[at(g)];
@@ -1987,6 +2239,7 @@ extern "C" ISOCLINE_API void law_shift_c(void* node, const double* m, const doub
 // eight genes are looked at; for the others fits get no more than a start.
 extern "C" ISOCLINE_API void law_look_c(void* node, double from, double low, double high, int K, const double* grid, int64_t every, double* x, double* A) {
     law::Node& n = *static_cast<law::Node*>(node);
+#ifdef _OPENMP
     #pragma omp parallel
     {
         const law::ThreadNoSubnormals guard;
@@ -2007,6 +2260,32 @@ extern "C" ISOCLINE_API void law_look_c(void* node, double from, double low, dou
             }
         }
     }
+#else
+    law_mt::run_workers((int64_t)(n.B), 8, [&](int, int, auto&& _mt_next) {
+
+        const law::ThreadNoSubnormals guard;
+        law::Lanes f(n);
+        law::Look r[law::W];
+        double E[law::W];
+        _mt_next([&](int64_t _mt_lo, int64_t _mt_hi) {
+            for (int64_t b = (int64_t)_mt_lo; b < (int64_t)_mt_hi; ++b) {
+
+            double* y = &n.x[(size_t)b * law::W];
+            for (int i = 0; i < law::W; ++i) { y[i] = from; E[i] = std::exp(from); }
+            f.coefficients(n, b); f.variance(E); f.begin(n.p);
+            if (b % every == 0) law::locate(f, n.p, low, high, 0.1, y, r);
+            f.give(n, b);
+            for (int i = 0; b % every == 0 && i < n.filled(b); ++i) {
+                const size_t g = (size_t)b * law::W + i;
+                x[g] = r[i].x;
+                for (int k = 0; k < K; ++k) { const double t = std::exp(grid[k]) + r[i].s; A[g * K + k] = -0.5 * r[i].free * (std::log(t) + r[i].S / t); }
+            }
+        
+            }
+        });
+
+        });
+#endif
 }
 
 // Fits at one donor variance E per gene. Results: coefficients (G, p), variance of the tested ones (G); if asked for, standardised donor effects R in steps of 1/16, for gene g and donor d
@@ -2016,6 +2295,7 @@ extern "C" ISOCLINE_API void law_fit_c(void* node, const double* E, double* coef
     law::Node& n = *static_cast<law::Node*>(node);
     using law::W;
     const int p = n.p, q = n.q;
+#ifdef _OPENMP
     #pragma omp parallel
     {
         const law::ThreadNoSubnormals guard;
@@ -2049,6 +2329,45 @@ extern "C" ISOCLINE_API void law_fit_c(void* node, const double* E, double* coef
             }
         }
     }
+#else
+    law_mt::run_workers((int64_t)(n.B), 8, [&](int, int, auto&& _mt_next) {
+
+        const law::ThreadNoSubnormals guard;
+        law::Lanes f(n);
+        double e[W], t[W];
+        std::vector<double> z((size_t)p);
+        _mt_next([&](int64_t _mt_lo, int64_t _mt_hi) {
+            for (int64_t b = (int64_t)_mt_lo; b < (int64_t)_mt_hi; ++b) {
+
+            for (int i = 0; i < W; ++i) e[i] = E[std::min(b * W + i, n.G - 1)];
+            f.take(n, b); f.variance(e);
+            f.run(p, true, 100, 1e-6, nullptr);
+            f.give(n, b);
+            const int m = n.filled(b);
+            for (int i = 0; i < m; ++i) {
+                const size_t g = (size_t)b * W + i;
+                var[g] = f.tested_var(p, q, i);
+                for (int j = 0; j < p; ++j) coef[g * p + j] = f.be.at(j, i);
+                if (R && f.compact) for (int d = 0; d < n.D; ++d) R[order[g] * S + unit[d]] = 0;
+                if (R) for (int d = 0; d < f.rows(i); ++d) {
+                    const size_t o = (size_t)d * W + i;
+                    const double r = f.wt[o] > 0.0 ? f.u[o] * f.ip[o] / std::sqrt(std::max(f.mu[o] * f.iu[o], 1e-300)) : 0.0;
+                    R[order[g] * S + unit[f.donor(d, i)]] = (int8_t)std::nearbyint(std::min(std::max(16.0 * r, -127.0), 127.0));
+                }
+                if (!lone) continue;
+                t[i] = 0.0;
+                for (int d = 0; d < f.rows(i); ++d) {
+                    double own; const double seen = f.leverage(d, i, z.data(), &own), w = f.ww[(size_t)d * W + i];
+                    t[i] = std::max(t[i], w * w * own * wide / (1.0 + wide * seen));
+                }
+                lone[g] = t[i];
+            }
+        
+            }
+        });
+
+        });
+#endif
 }
 
 // Where "no change" lies seen from every gene, at donor variances E. The tested coefficients are held at zero, the others and the donor effects at their best, then all take one step: what it does to
@@ -2059,6 +2378,7 @@ extern "C" ISOCLINE_API void law_scores_c(void* node, const double* E, int first
     law::Node& n = *static_cast<law::Node*>(node);
     using law::W;
     const int p = n.p, q = n.q;
+#ifdef _OPENMP
     #pragma omp parallel
     {
         const law::ThreadNoSubnormals guard;
@@ -2086,6 +2406,39 @@ extern "C" ISOCLINE_API void law_scores_c(void* node, const double* E, int first
             }
         }
     }
+#else
+    law_mt::run_workers((int64_t)(n.B), 8, [&](int, int, auto&& _mt_next) {
+
+        const law::ThreadNoSubnormals guard;
+        law::Lanes f(n);
+        double e[W], ll[W];
+        _mt_next([&](int64_t _mt_lo, int64_t _mt_hi) {
+            for (int64_t k = (int64_t)_mt_lo; k < (int64_t)_mt_hi; ++k) {
+
+            for (int i = 0; i < W; ++i) e[i] = E[std::min(k * W + i, n.G - 1)];
+            if (first) {
+                f.take(n, k); f.variance(e);
+                f.run(p, false, 100, 1e-6, ll);
+                std::copy_n(ll, n.filled(k), top + k * W);
+            }
+            f.take(n, k); f.variance(e);
+            for (int j = p - q; j < p; ++j) for (int i = 0; i < W; ++i) f.be.at(j, i) = 0.0;
+            f.begin(p - q);
+            f.run(p - q, false, 100, 1e-6, ll);
+            f.step(p, false, false);
+            f.F = f.A;
+            for (int i = 0; i < n.filled(k); ++i) {
+                const int64_t g = k * W + i;
+                v[g] = f.tested_var(p, q, i);
+                far[g] = std::max(2.0 * (top[g] - ll[i]), 0.0);
+                for (int j = 0; j < q; ++j) b[g * q + j] = f.g.at(p - q + j, i);
+            }
+        
+            }
+        });
+
+        });
+#endif
 }
 
 // Median over genes of what every donor's log count differs by from its rate without donor effect, weighted by information, at donor variances E.
@@ -2226,6 +2579,7 @@ extern "C" ISOCLINE_API int64_t law_table_c(void* node, int N, int every, int K,
     std::vector<double> lo(n.G), hi(n.G);
     std::vector<int64_t> todo(n.G), coarse;
     for (int64_t g = 0; g < n.G; ++g) todo[g] = g;
+#ifdef _OPENMP
     #pragma omp parallel
     {
         const law::ThreadNoSubnormals guard;
@@ -2239,6 +2593,26 @@ extern "C" ISOCLINE_API int64_t law_table_c(void* node, int N, int every, int K,
             for (int i = 0; i < n.filled(b); ++i) { const int64_t g = b * W + i; look[g] = r[i]; law::ends(r[i], low, high, 22.0, &lo[g], &hi[g]); }
         }
     }
+#else
+    law_mt::run_workers((int64_t)(n.B), 8, [&](int, int, auto&& _mt_next) {
+
+        const law::ThreadNoSubnormals guard;
+        law::Lanes f(n);
+        law::Look r[W];
+        _mt_next([&](int64_t _mt_lo, int64_t _mt_hi) {
+            for (int64_t b = (int64_t)_mt_lo; b < (int64_t)_mt_hi; ++b) {
+
+            f.take(n, b);
+            law::locate(f, p, low, high, 0.25, &n.x[(size_t)b * W], r);
+            f.give(n, b);
+            for (int i = 0; i < n.filled(b); ++i) { const int64_t g = b * W + i; look[g] = r[i]; law::ends(r[i], low, high, 22.0, &lo[g], &hi[g]); }
+        
+            }
+        });
+
+        });
+#endif
+    const bool dense=n.wt.empty() && n.pairs.empty();
     int64_t again = 0;
     for (int twice = 0; twice < 3 && !todo.empty(); ++twice, N = 2 * N - 1) {
         const int H = (N - 1) / every + 1;
@@ -2251,9 +2625,9 @@ extern "C" ISOCLINE_API int64_t law_table_c(void* node, int N, int every, int K,
         for (int round = 0; !todo.empty(); ++round) {
             const bool whole = round == 0 && twice == 0;
             std::vector<char> more(todo.size(), 0);  // 1: another range, 2: more points
-            law::Node part(n.D, whole ? 0 : (int64_t)todo.size(), p, n.q, n.X.data(), !n.pairs.empty());  // these genes on their own
+            law::Node part(n.D, whole || dense ? 0 : (int64_t)todo.size(), p, n.q, n.X.data(), !n.pairs.empty());  // these genes on their own
             if (!whole && !n.pairs.empty()) part.subset(n, todo);
-            else if (!whole) {
+            else if (!whole && !dense) {
                 part.level = n.level;
                 if (!n.off.empty()) part.off.make(part.size());
                 if (!n.wt.empty()) part.wt.make(part.size());
@@ -2268,21 +2642,38 @@ extern "C" ISOCLINE_API int64_t law_table_c(void* node, int N, int every, int K,
                     for (int k = 0; k < p; ++k) part.be[((size_t)(t / W) * p + k) * W + i] = n.be[((size_t)(g / W) * p + k) * W + j];
                 }
             }
-            const law::Node& now = whole ? n : part;
+            const law::Node& now = whole || dense ? n : part;
+            const int64_t count=(int64_t)todo.size();
+            const int64_t groups=(count+W-1)/W;
             #pragma omp parallel
             {
                 const law::ThreadNoSubnormals guard;
                 law::Lanes f(now);
                 law::NodeFits o(n.D, p, N);
+                law::SavedPath path(n.D,p,H);
+                std::unique_ptr<law::LeafBatch> pending;
+                const auto flush=[&]() {
+                    if (!pending || !pending->count) return;
+                    auto& q=*pending;
+                    const int used=q.count;
+                    while (q.count<W) q.add(0,q.id[0],q.index[0],q.a[0],q.z[0],q.saved,q.f,q.o);
+                    bool skip[W]; double left[W];
+                    for (int i=0;i<W;++i) skip[i]=i>=used;
+                    law::roots(q.saved,q.f,q.o,p,n.q,N,every);
+                    law::interpolate(q.o,N,H,K,cn.data(),ch.data(),fine,flat,q.a,q.z,q.id,skip,x,A,bt,co,va,left);
+                    for (int i=0;i<used;++i) if (left[i]>rough) more[q.index[i]]=2;
+                    q.count=0;
+                };
                 #pragma omp for schedule(dynamic, 4)
-                for (int64_t b = 0; b < now.B; ++b) {
+                for (int64_t b = 0; b < groups; ++b) {
                     int64_t id[W]; const law::Look* r[W]; double a[W], z[W], left[W]; bool skip[W];
                     for (int i = 0; i < W; ++i) { const int64_t g = id[i] = todo[std::min<int64_t>(b * W + i, (int64_t)todo.size() - 1)]; r[i] = &look[g]; a[i] = lo[g]; z[i] = hi[g]; }
-                    f.take(now, b);
+                    if (!whole && dense) f.gather(n,id);
+                    else f.coefficients(now,b);
                     law::place(o, N, r, a, z);
-                    law::nodes(f, o, p, n.q, N, every);
+                    law::surface(path,f,o,p,n.q,N,every);
                     for (int i = 0; i < W; ++i) {
-                        skip[i] = i >= now.filled(b);
+                        skip[i] = b*W+i>=count;
                         if (skip[i] || round == 9) continue;
                         const auto l = [&](int k) { return o.ll[(size_t)k * W + i]; };
                         double t = l(0), wide = std::max(0.5 * (z[i] - a[i]), 0.5);
@@ -2294,9 +2685,24 @@ extern "C" ISOCLINE_API int64_t law_table_c(void* node, int N, int every, int K,
                         if (na == a[i] && nz == z[i]) continue;
                         lo[id[i]] = na; hi[id[i]] = nz; more[b * W + i] = 1; skip[i] = true;
                     }
+                    int live=0;
+                    for (int i=0;i<W;++i) live+=!skip[i];
+                    if (!live) continue;
+                    // A compact exposure uses the same lane-specific design as
+                    // the corrected surface. Regroup only unweighted columns.
+                    if (dense && live<W) {
+                        if (!pending) pending.reset(new law::LeafBatch(n,N,H));
+                        for (int i=0;i<W;++i) if (!skip[i]) {
+                            pending->add(i,id[i],b*W+i,a[i],z[i],path,f,o);
+                            if (pending->count==W) flush();
+                        }
+                        continue;
+                    }
+                    law::roots(path,f,o,p,n.q,N,every);
                     law::interpolate(o, N, H, K, cn.data(), ch.data(), fine, flat, a, z, id, skip, x, A, bt, co, va, left);
                     for (int i = 0; i < W; ++i) if (!skip[i] && left[i] > rough) more[b * W + i] = 2;
                 }
+                flush();
             }
             std::vector<int64_t> next;
             for (size_t t = 0; t < todo.size(); ++t) if (more[t]) (more[t] == 1 ? next : coarse).push_back(todo[t]);
@@ -2360,6 +2766,7 @@ extern "C" ISOCLINE_API void law_lone_c(void* node, const double* E, int J, cons
     law::Node& n = *static_cast<law::Node*>(node);
     using law::W;
     const int p = n.p;
+#ifdef _OPENMP
     #pragma omp parallel
     {
         const law::ThreadNoSubnormals guard;
@@ -2387,6 +2794,39 @@ extern "C" ISOCLINE_API void law_lone_c(void* node, const double* E, int J, cons
             }
         }
     }
+#else
+    law_mt::run_workers((int64_t)(n.B), 16, [&](int, int, auto&& _mt_next) {
+
+        const law::ThreadNoSubnormals guard;
+        law::Lanes f(n);
+        double e[W];
+        std::vector<double> z((size_t)p);
+        _mt_next([&](int64_t _mt_lo, int64_t _mt_hi) {
+            for (int64_t b = (int64_t)_mt_lo; b < (int64_t)_mt_hi; ++b) {
+
+            for (int i = 0; i < W; ++i) e[i] = E[std::min(b * W + i, n.G - 1)];
+            f.take(n, b); f.variance(e);
+            f.run(p, true, 100, 1e-6, nullptr);
+            for (int i = 0; i < n.filled(b); ++i) {
+                double *w = weight + (b * W + i) * J, *g = grow + (b * W + i) * J;
+                for (int j = 0; j < J; ++j) w[j] = g[j] = 0.0;
+                for (int d = 0; d < f.rows(i); ++d) {
+                    double own = 0.0; const size_t o = (size_t)d * W + i;
+                    const double seen = f.leverage(d, i, z.data(), &own), in = f.ww[o], r = f.wt[o] * (f.c[o] - f.mu[o]);
+                    for (int j = 0; j < J && in > 0.0; ++j) {
+                        const double s = sizes[j], q = 1.0 + s * seen, by = in * in * own * s / q;
+                        if (by <= 1.0) continue;
+                        w[j] += odds[j] * (seen > 0.0 ? std::exp(std::min(0.5 * (r * r * s / q - std::log(q)), 0.0)) : 1.0);
+                        g[j] = std::max(g[j], by);
+                    }
+                }
+            }
+        
+            }
+        });
+
+        });
+#endif
 }
 
 // Sums over the given rows (D) of every column of a source, each row divided by per[row]: of the counts, of their squares, and weighted by sqrt(2), sqrt(3), ... in the order of the rows.
@@ -2638,6 +3078,7 @@ struct PairTile {
 extern "C" ISOCLINE_API void* law_pair_table_c(int D, int64_t G, const void* C, int type, int64_t width,
     const int64_t* row, const int64_t* col, const double* per, const double* y2, const double* yl,
     const double* Z, const double* curvature, int64_t* entries) {
+    law::arena_trim_internal();
     *entries = 0;
     std::unique_ptr<law::PairTable> table;
     try {
@@ -2846,6 +3287,7 @@ extern "C" ISOCLINE_API int law_shapes_c(
     std::vector<double> common(J), theta((size_t)B * J);
     std::vector<int64_t> first((size_t)B + 1, G);
     for (int64_t g = G - 1; g >= 0; --g) first[bin[g]] = g;
+#ifdef _OPENMP
     #pragma omp parallel
     {
         const law::ThreadNoSubnormals guard;
@@ -2860,6 +3302,26 @@ extern "C" ISOCLINE_API int law_shapes_c(
             for (int j = 0; j < J; ++j) L.at(g, j) = std::max(H[j], 1e-35);
         }
     }
+#else
+    law_mt::run_workers((int64_t)(G), 8, [&](int, int, auto&& _mt_next) {
+
+        const law::ThreadNoSubnormals guard;
+        std::vector<double> H((size_t)J * K), a(K);
+        _mt_next([&](int64_t _mt_lo, int64_t _mt_hi) {
+            for (int64_t g = (int64_t)_mt_lo; g < (int64_t)_mt_hi; ++g) {
+
+            const double *Ag = A + order[g] * K;
+            double mx = -std::numeric_limits<double>::infinity();
+            for (int k = 0; k < K; ++k) mx = std::max(mx, Ag[k]);
+            for (int k = 0; k < K; ++k) a[k] = law::vexp(Ag[k] - mx);
+            bells.sums(K, x + order[g] * K, a.data(), H.data());
+            for (int j = 0; j < J; ++j) L.at(g, j) = std::max(H[j], 1e-35);
+        
+            }
+        });
+
+        });
+#endif
     { const law::ThreadNoSubnormals guard; law::Shares f(L); f.solve(extra, tol, true, common.data()); }
     for (int b = 0; b < B; ++b) std::copy(common.begin(), common.end(), theta.begin() + (size_t)b * J);
     int window = 0;
@@ -3085,6 +3547,7 @@ extern "C" ISOCLINE_API void law_evidence_c(
 ) {
     const law::Tail tab(tail, nz, (nz - 1) / zmax);
     const law::Tail rtab(ref_tail ? ref_tail : tail, nz, (nz - 1) / zmax);
+#ifdef _OPENMP
     #pragma omp parallel
     {
         const law::ThreadNoSubnormals guard;
@@ -3199,6 +3662,125 @@ extern "C" ISOCLINE_API void law_evidence_c(
             }
         }
     }
+#else
+    law_mt::run_workers((int64_t)(G), 16, [&](int, int, auto&& _mt_next) {
+
+        const law::ThreadNoSubnormals guard;
+        const int Jw = (J + law::W - 1) / law::W * law::W; const size_t most = (size_t)K * M + law::W;
+        std::vector<double> wk(K), t2(K), isv(K), same(K), xg(Jw), re(J), ze(J), tot(J), s(J), pn(Jw), pl(most), pv(most), pt(most), pw(most), pb(most);
+        std::vector<int> pk(most, 0), pm(most, 0);
+        law::Pairs pairs((size_t)K * M, J);
+        _mt_next([&](int64_t _mt_lo, int64_t _mt_hi) {
+            for (int64_t g = (int64_t)_mt_lo; g < (int64_t)_mt_hi; ++g) {
+
+            const double *Ag = A + g * K, *vg = v + g * K, *rh = rho + g * K, *bg = bt + g * K, *bf = b + g * K;
+            const int64_t to = order[g];
+            double mx = -std::numeric_limits<double>::infinity(), tr = 0.0, mean = 0.0, off = 0.0;
+            for (int k = 0; k < K; ++k) mx = std::max(mx, Ag[k]);
+            for (int k = 0; k < K; ++k) { wk[k] = law::vexp(Ag[k] - mx) * rh[k]; tr += wk[k]; isv[k] = 1.0 / std::sqrt(vg[k]); t2[k] = law::vexp(x2[g * K + k]); }
+            for (int k = 0; k < K; ++k) { wk[k] /= tr; mean += wk[k] * vg[k]; }
+            for (int f = 0; f < F; ++f) off += odd[g * F + f];
+            for (int j = 0; j < Jw; ++j) xg[j] = delta + std::sqrt(mean) * effects[std::min(j, J - 1)];
+            int n = 0;
+            for (int k = 0; k < K; ++k) {
+                if (wk[k] < 1e-12) continue;
+                for (int m = 0; m < M; ++m, ++n) { pk[n] = k; pm[n] = m; pv[n] = vg[k]; pt[n] = s2[m] * t2[k]; pw[n] = wk[k] * pi[m]; pb[n] = bf[k]; pairs.z2[n] = bg[k] * bg[k]; }
+            }
+            for (int i = n; i % law::W; ++i) { pv[i] = pv[0]; pt[i] = pt[0]; pw[i] = pb[i] = 0.0; pairs.z2[i] = pairs.z2[0]; }
+            pairs.set(n, q, pv.data(), pt.data(), pw.data(), pl.data());
+            const auto beyond = [&](const double* z) { double t = 0.0; for (int i = 0; i < n; ++i) { const int k = pk[i]; t += pairs.po[i] * law::excess2(pl[i] * z[k], pl[i] * vg[k], delta) / vg[k]; } return t; };  // evidence with a threshold
+            const auto larger = [&](const double* z) {  // probability of a larger effect if all donors are like the others
+                double p = 0.0;
+                for (int k = 0; k < K; ++k) {
+                    if (wk[k] < 1e-12) continue;
+                    const double az = std::fabs(z[k]), lo = (az - delta) * isv[k], up = (az + delta) * isv[k];
+                    p += wk[k] * (delta > 0.0 ? law::Tail::signed_half(lo, tab.at(std::fabs(lo))) + law::Tail::signed_half(up, tab.at(up)) : tab.at(up));
+                }
+                return p;
+            };
+            const auto null = [&](double p, double centre) {  // that, or one is far off unseen; centre: mean of the effect over the donor variances
+                if (off <= 0.0) return p;
+                const double far = std::max(std::fabs(centre) - delta, 0.0);
+                double o = 0.0;
+                for (int f = 0; f < F; ++f) o += odd[g * F + f] * tab.at(std::min(far / std::sqrt(mean * (1.0 + grow[g * F + f])), zmax));
+                return off < 1.0 ? (1.0 - off) * p + o : o / off;
+            };
+            {   // at the observed effect, which depends a little on the donor variance
+                double t, u, z = 0.0, sh = 0.0, neg = 0.0, nul = 0.0, eff = 0.0, va = 0.0, lt = 0.0, don = 0.0;
+                pairs.at(&t, &u);
+                if (delta > 0.0) u = beyond(bg);
+                for (int k = 0; k < K; ++k) { const double a = wk[k]; z += a * bg[k]; eff += a * bf[k]; va += a * vg[k]; lt += a * x2[g * K + k]; don += a * std::min(t2[k] * c0 / vg[k], 1.0); }
+                if (q == 1) pairs.sign(pb.data(), pv.data(), pl.data(), tab, &sh, &neg);
+                for (int i = 0; i < n; ++i) if (s2[pm[i]] == 0.0) nul += pairs.po[i];
+                const double po = null(larger(bg), z);
+                double eo = u / t;
+                if (ref_tail && ref_tail != tail) {
+                    auto inv_t = [&](const double* tbl, double pval) {
+                        int l = 0, st = 4;
+                        while (l + st < nz - 1 && tbl[l + st] >= pval) { l += st; st *= 2; }
+                        int h = std::min(l + st, nz - 1);
+                        while (h - l > 1) { const int m = (l + h) / 2; if (tbl[m] >= pval) l = m; else h = m; }
+                        const double d = tbl[l] - tbl[h];
+                        return (l + (d > 0.0 ? std::min(std::max((tbl[l] - pval) / d, 0.0), 1.0) : 0.0)) / tab.inv;
+                    };
+                    const double zr = inv_t(tail, po), zq = inv_t(ref_tail, po);
+                    if (zr > 1e-12) { const double sc = std::min(zq / zr, 1.0); eo *= sc * sc; }
+                }
+                e_obs[to] = eo; p_obs[to] = po;
+                double* o = summary + to * 7;
+                o[0] = eff; o[1] = va; o[2] = lt; o[3] = sh / t; o[4] = neg / t; o[5] = nul / t; o[6] = don;
+            }
+            if (delta <= 0.0) {
+                pairs.along(J, even, xg.data(), tot.data(), s.data());
+                std::fill(pn.begin(), pn.end(), 0.0);
+                for (int k = 0; k < K; ++k) if (wk[k] >= 1e-12) law::tails(Jw, xg.data(), isv[k], wk[k], tab, pn.data());
+            }
+            int lo = 0, lor = 0;
+            const bool cal_t = (ref_tail && ref_tail != tail);
+            const double* rt = ref_tail ? ref_tail : tail;
+            for (int j = 0; j < J; ++j) {
+                if (delta > 0.0) {
+                    double u;
+                    std::fill(same.begin(), same.end(), xg[j]);
+                    std::fill(pairs.z2.begin(), pairs.z2.end(), xg[j] * xg[j]);
+                    pairs.at(&tot[j], &u);
+                    s[j] = beyond(same.data());
+                }
+                const double p = null(delta > 0.0 ? larger(same.data()) : pn[j], xg[j]);
+                int step = 4;
+                while (lo + step < nz - 1 && rt[lo + step] >= p) { lo += step; step *= 2; }
+                int hi = std::min(lo + step, nz - 1);
+                while (hi - lo > 1) { const int mi = (lo + hi) / 2; if (rt[mi] >= p) lo = mi; else hi = mi; }
+                const double den = rt[lo] - rt[hi];
+                ze[j] = (lo + (den > 0.0 ? std::min(std::max((rt[lo] - p) / den, 0.0), 1.0) : 0.0)) / tab.inv;
+                if (j && ze[j] < ze[j - 1]) ze[j] = ze[j - 1];
+                double ev = std::max(s[j] / tot[j], 0.0);
+                if (cal_t) {
+                    int sr = 4;
+                    while (lor + sr < nz - 1 && tail[lor + sr] >= p) { lor += sr; sr *= 2; }
+                    int hr = std::min(lor + sr, nz - 1);
+                    while (hr - lor > 1) { const int mi = (lor + hr) / 2; if (tail[mi] >= p) lor = mi; else hr = mi; }
+                    const double dr = tail[lor] - tail[hr];
+                    const double zr = (lor + (dr > 0.0 ? std::min(std::max((tail[lor] - p) / dr, 0.0), 1.0) : 0.0)) / tab.inv;
+                    if (zr > 1e-12) { const double sc = std::min(ze[j] / zr, 1.0); ev *= sc * sc; }
+                }
+                re[j] = j ? std::max(ev, re[j - 1]) : ev;  // evidence rises with the effect
+                E[to * J + j] = (float)re[j];
+                lP[to * J + j] = (float)law::vlog(std::max(p, 1e-300));
+            }
+            for (double& r : re) r = std::sqrt(r);
+            int j = 0;
+            for (int i = 0; i < Z; ++i) {
+                while (j < J - 2 && ze[j + 1] < zg[i]) ++j;
+                const double d = ze[j + 1] - ze[j], f = d > 1e-9 ? std::max((zg[i] - ze[j]) / d, 0.0) : 0.0;
+                rE[to * Z + i] = (float)(re[j] + f * (re[j + 1] - re[j]));
+            }
+        
+            }
+        });
+
+        });
+#endif
 }
 
 namespace law {
@@ -3221,11 +3803,6 @@ LAW_SIMD static void survival(int J, const double* e, const double* l, int64_t n
     for (int64_t i = 0; i < nt; i += W) { const V x = get(r + i); put(s + i, get(s + i) + w * pick(less(all(-690.0), x), vexp(lesser(x, all(0.0))), all(0.0))); }
 }
 
-// Adds the evidence of one node to s, at R (a multiple of W) sizes of noise a * rad. e: its root at sizes that `pos` finds from a uniform grid of np.
-LAW_SIMD static void evidence_at(int R, double a, const double* rad, const double* pos, int np, const float* e, double* s) {
-    const V last = all(np - 1.000001);
-    for (int r = 0; r < R; r += W) { const V v = between(e, between(pos, a * get(rad + r), last), last); put(s + r, get(s + r) + v * v); }
-}
 }  // namespace law
 
 // Mean over genes of P(evidence >= T), T rising. E, lP: evidence and log null probability along each gene's grid of effects; E rises, lP falls.
@@ -3261,7 +3838,7 @@ extern "C" ISOCLINE_API int pql_workers_c() {
 #ifdef _OPENMP
     return std::min(omp_get_num_procs(), omp_get_max_threads());
 #else
-    return 1;
+    return law_mt::workers();
 #endif
 }
 
@@ -4010,75 +4587,98 @@ static double fits_profile(int64_t G, const double* n, const double* ip, double 
 // 32-bit whole numbers, of which the given genes (G) are used. A profile is that of the other donors with one molecule per gene shared out like `common` (G, sums to 1). Counts scatter around it with
 // variance f m^2, one number for all, learned first.
 namespace law {
-struct ProfileMass {
-    double a=0.0, b=0.0;
+// One donor shift multiplies every candidate. Its log contribution is thus
+// common to all choices. The normalizer is a scalar per donor and state.
+struct ProfileTerms {
+    static constexpr int box = (std::numeric_limits<double>::max_exponent-1)/6;
+    static bool safe(double t) { return t>=std::ldexp(1.0,-box) && t<=std::ldexp(1.0,box); }
+    struct Bin { double mass=0.0, moment=0.0, sum=0.0, squares=0.0, count=0.0; };
+    bool ok=false;
+    double lower=0.0, common=0.0, normalizer=0.0, total=0.0, weighted=0.0;
+    std::vector<Bin> bins;
+
+    // Jensen applied to both log(1+x) terms, once with counting
+    // measure and once with the observed mass as the measure.
+    double floor(double t, double f, double gamma) const {
+        double y=lower+t*normalizer;
+        for (const Bin& v : bins) {
+            y-=v.count*(std::log1p(f*t*(v.sum/v.count))/f);
+            if (v.mass>0.0) y-=v.mass*std::log1p(f*(v.moment/v.mass));
+        }
+        return y-gamma*(t+t*total);
+    }
+    // log(1+x)/x is an integral of 1/(1+xu) for u in [0,1].
+    // Jensen over each nonempty interval of the profile p.
+    double penalty(double t, double f) const {
+        double value=0.0;
+        for (const Bin& v : bins) {
+            const double y=f*t*(v.squares/v.sum);
+            value+=v.sum*(std::log1p(y)/y);
+        }
+        return t*value;
+    }
 };
 
-// h(log m)=log m - log(1+fm) is concave. Sample it at a common log
-// library size, so all K tangents can be summed as two sparse products.
-// j(y)=log(1+y)/y is convex (integrate 1/(1+yu) on 0<=u<=1). Jensen
-// with probability weights p, grouped by exponent, gives a lower bound
-// on the penalty t*sum p*j(f*t*p) using only the first two moments.
-struct ShiftBound {
+// For every observation h(x)=x-log(1+f exp x) is increasing concave.
+// At a common mass and unshifted upper profile its tangents are shared
+// by all donors. They need two columns per state, no planes per donor.
+struct CommonTangent {
     const size_t width;
-    const int64_t G;
-    const double f, guard;
-    double log_center=0, center=0;
-    bool ok;
-    std::vector<float> plane;
-    std::vector<double> dots;
-    std::vector<std::vector<ProfileMass>> bins;
-    static constexpr int box = (std::numeric_limits<double>::max_exponent-1)/6;
-    static bool inside(double x) { return x>=std::ldexp(1.0,-box) && x<=std::ldexp(1.0,box); }
-    ShiftBound(int K, int64_t G_, double f_)
-        : width(((size_t)K+W-1)/W*W), G(G_), f(f_), guard((4.0*G+std::numeric_limits<double>::max_exponent)*std::numeric_limits<double>::epsilon()),
-          plane(width*2*G), dots(width*2), bins(K) {}
-    void start(double low, double high) {
-        ok = inside(f) && inside(low) && inside(high) && guard<1.0;
-        if (ok) {
-            center=std::sqrt(low*high);
-            log_center=std::log(center);
+    const int64_t n;
+    std::vector<float> slopes;
+    bool ok=false;
+    double slack=0.0, center=0.0;
+    static constexpr double limit=std::numeric_limits<double>::max_exponent;
+    CommonTangent(int K, int64_t G,const double* w, const double* size,
+                  const double* common, const std::vector<double>& sums, double f)
+        : width(((size_t)K+W-1)/W*W), n(G), slopes(2*width*G) {
+        const double z=(4.0*G+limit)*std::numeric_limits<double>::epsilon();
+        double low=std::numeric_limits<double>::infinity(),high=0;
+        for (double s : sums) if (s>0.0) { low=std::min(low,s); high=std::max(high,s); }
+        if (!(z<1.0) || !ProfileTerms::safe(low) || !ProfileTerms::safe(high) || !ProfileTerms::safe(f)) return;
+        // The count-weighted mean log mass minimizes the sum of
+        // tangent residuals in each unshifted profile coordinate.
+        double mass=0.0,moment=0.0;
+        for (double s : sums) if (s>0.0) { mass+=s; moment+=s*std::log(s); }
+        center=std::exp(moment/mass);
+        if (!ProfileTerms::safe(center)) return;
+        // On the normal range logs have absolute size below limit. Account
+        // for both sides' reductions, normalizations, products and logs.
+        slack=8.0*limit*z/(1.0-z);
+        for (int64_t g=0;g<n;++g) {
+            float* row=slopes.data()+2*width*g;
+            for (int j=0;j<K;++j) {
+                const double u=(w[(size_t)j*n+g]+G*common[g])/(size[j]+G);
+                if (!ProfileTerms::safe(u)) return;
+                const double a=f*center*u;
+                row[j]=(float)std::log(u/(1.0+a));
+                row[width+j]=(float)(a/(1.0+a));
+            }
         }
+        ok=true;
     }
-    void store(int j, const double* ip) {
-        ProfileMass bank[2*box+2]{};
-        for (int64_t g=0;g<G;++g) {
-            const double p=1.0/ip[g], m=center*p, v=1.0/(1.0+f*m);
-            if (!inside(p)) { ok=false; return; }
-            float* row=plane.data()+2*width*g;
-            row[j]=(float)std::log(m*v); row[width+j]=(float)v;
-            ProfileMass& b=bank[std::ilogb(p)+box];
-            b.a+=p; b.b+=p*p;
-        }
-        bins[j].clear();
-        for (auto b : bank) if (b.a>0.0) bins[j].push_back(b);
-    }
-    LAW_MEMBER void project(const double* n) {
-        std::fill(dots.begin(),dots.end(),0.0);
-        for (int64_t g=0;g<G;++g) if (n[g]>0.0) {
-            const V c=all(n[g]);
-            const float* row=plane.data()+2*width*g;
-            for (size_t j=0;j<2*width;j+=W) put(dots.data()+j,get(dots.data()+j)+c*get(row+j));
-        }
-    }
-    double at(int j, double t, double x) const {
-        if (!ok) return std::numeric_limits<double>::infinity();
-        double loss=0;
-        for (auto b : bins[j]) {
-            const double y=f*t*(b.b/b.a);
-            loss+=b.a*(std::log1p(y)/y);
-        }
-        const double bound=dots[j]+dots[width+j]*x-t*loss;
-        // |log y| below L for every normal intermediate. Allow for the two
-        // rounded plane columns and four sequential reductions (both sides),
-        // with margin for the positive arithmetic and libm at native precision.
-        constexpr double L=std::numeric_limits<double>::max_exponent;
-        const double storage=4.0*L*t*std::numeric_limits<float>::epsilon();
-        const double roundoff=8.0*L*(t+t*loss)*(guard/(1.0-guard));
-        return bound+(storage+roundoff);
+    double upper(int j,const double* dots, double t,double f,const ProfileTerms& r) const {
+        const double y=r.penalty(t,f);
+        const double b=dots[j]+(t-dots[width+j])*r.normalizer-y;
+        const double storage=4.0*limit*t*std::numeric_limits<float>::epsilon();
+        return b+(storage+slack*(t+y));
     }
 };
-LAW_SIMD static void sparse_product(ShiftBound& b, const double* n) { b.project(n); }
+LAW_SIMD static void tangents(const CommonTangent& a,const double* n,const double* logshift,
+                              double t,double* dots) {
+    const size_t width=a.width;
+    const double x=std::log(t/a.center);
+    std::fill_n(dots,2*width,0.0);
+    for (int64_t g=0;g<a.n;++g) if (n[g]>0.0) {
+        const auto* row=a.slopes.data()+g*2*width;
+        const V value=all(n[g]),b=all(n[g]*(x+logshift[g]));
+        for (size_t i=0;i<width;i+=W) {
+            const V slope=get(row+width+i);
+            put(dots+i,get(dots+i)+(value*get(row+i)-b*slope));
+            put(dots+width+i,get(dots+width+i)+value*slope);
+        }
+    }
+}
 } // namespace law
 static void assign_profile(int K, int D, int64_t width, int64_t G, const int64_t* gene, const void* C, int packed, const uint8_t* here, const double* common, double* fit, int64_t* to, double* trace, double* work) {
     if (G <= 0 || K <= 1) {
@@ -4120,19 +4720,25 @@ static void assign_profile(int K, int D, int64_t width, int64_t G, const int64_t
             inv_den[k] = 1.0 / (size[k] - sum[(size_t)k * D + d] + (double)G);
         }
         const double inv_base = 1.0 / (tot_d + (double)G);
-        for (int64_t g = 0; g < G; ++g) {
-            double sum_c = 0.0, exp_g = 0.0;
-            const double prior_g = (double)G * common[g];
-            for (int k = 0; k < K; ++k) {
-                const double c = at(k, d, g);
-                sum_c += c;
-                if (w_d[k] > 0.0) exp_g += w_d[k] * (whole[(size_t)k * G + g] - c + prior_g) * inv_den[k];
+        // Sum states in the same order, scan genes consecutively.
+        std::vector<double> counts((size_t)G,0.0);
+        std::fill(shift.begin(),shift.end(),0.0);
+        for (int k=0;k<K;++k) {
+            const double* w=whole.data()+(size_t)k*G;
+            for (int64_t g=0;g<G;++g) {
+                const double c=at(k,d,g);
+                counts[g]+=c;
+                if (w_d[k]>0.0) shift[g]+=w_d[k]*(w[g]-c+(double)G*common[g])*inv_den[k];
             }
-            const double base_g = (sum_c + prior_g) * inv_base;
-            shift[g] = base_g / std::max(exp_g, 1e-300);
+        }
+        for (int64_t g=0;g<G;++g) {
+            const double base=(counts[g]+(double)G*common[g])*inv_base;
+            shift[g]=base/std::max(shift[g],1e-300);
         }
         return tot_d;
     };
+    using Bound=law::ProfileTerms;
+    std::vector<Bound> record(to ? (size_t)K*D : 0);
     #pragma omp parallel
     {
         const law::ThreadNoSubnormals guard;
@@ -4140,6 +4746,7 @@ static void assign_profile(int K, int D, int64_t width, int64_t G, const int64_t
         #pragma omp for schedule(dynamic, 1)
         for (int d = 0; d < D; ++d) {
             if (donor_shift(d, shift) <= 0.0) continue;
+            const bool valid=!to || std::all_of(shift.begin(),shift.end(),Bound::safe);
             double a = 0.0, b = 0.0;
             for (int k = 0; k < K; ++k) {
                 const double on = sum[(size_t)k * D + d];
@@ -4153,10 +4760,43 @@ static void assign_profile(int K, int D, int64_t width, int64_t G, const int64_t
                     padj[g] = p; psum += p;
                 }
                 const double scale = on / std::max(psum, 1e-300);
-                for (int64_t g = 0; g < G; ++g) {
-                    const double c = at(k, d, g), m = padj[g] * scale;
-                    a += (c - m) * (c - m) - m;
-                    b += m * m;
+                if (!to) {
+                    for (int64_t g=0;g<G;++g) {
+                        const double c=at(k,d,g), m=padj[g]*scale;
+                        a+=(c-m)*(c-m)-m; b+=m*m;
+                    }
+                    continue;
+                }
+                auto& u=record[(size_t)d*K+k];
+                const double mass=size[k]+G, normalizer=mass*inv_t/std::max(psum,1e-300);
+                bool safe=valid && Bound::safe(mass) && Bound::safe(inv_t) && Bound::safe(psum)
+                                && Bound::safe(normalizer) && Bound::safe(on);
+                double low=on,high=0.0;
+                Bound::Bin bins[2*Bound::box+1]{};
+                for (int64_t g=0;g<G;++g) {
+                    const double c=at(k,d,g), m=padj[g]*scale;
+                    a+=(c-m)*(c-m)-m; b+=m*m;
+                    low=std::min(low,m); high=std::max(high,m);
+                    u.total+=m; u.weighted+=m*m;
+                    if (safe) {
+                        if (!Bound::safe(m)) { safe=false; continue; }
+                        int64_t bits; std::memcpy(&bits,&m,sizeof(bits));
+                        auto& bin=bins[(bits>>52)-(std::numeric_limits<double>::max_exponent-1)+Bound::box];
+                        bin.sum+=m; bin.squares+=m*m; bin.count+=1.0;
+                        if (!(c>0.0)) continue;
+                        const double left=(w[g]-c+(double)G*common[g])/mass;
+                        if (!Bound::safe(left) || !Bound::safe(m)) { safe=false; continue; }
+                        u.lower+=c*std::log(left);
+                        if (trace) u.common+=c*std::log(on*shift[g]);
+                        bin.mass+=c; bin.moment+=c*m;
+                    }
+                }
+                if (safe && Bound::safe(low) && Bound::safe(high)) {
+                    u.weighted=(u.weighted/u.total)/on; u.total/=on; u.normalizer=std::log(normalizer);
+                    u.ok=Bound::safe(u.weighted) && Bound::safe(u.total);
+                    for (auto bin : bins) if (bin.sum>0.0) {
+                        bin.sum/=on; bin.squares/=on*on; u.bins.push_back(bin);
+                    }
                 }
             }
             over[d] = a; square[d] = b;
@@ -4166,11 +4806,12 @@ static void assign_profile(int K, int D, int64_t width, int64_t G, const int64_t
     for (int d = 0; d < D; ++d) { a += over[d]; b += square[d]; }
     const double f = std::max(a / std::max(b, 1e-300), 1e-9);
     if (to) {
+        const law::CommonTangent global(K,G,whole.data(),size.data(),common,sum,f);
         int64_t possible=0, removed=0, rows=0, fallback=0;
         #pragma omp parallel reduction(+:possible,removed,rows,fallback)
         {
             const law::ThreadNoSubnormals guard;
-            law::ShiftBound plane(K,G,f);
+            std::vector<double> dots(global.width*2),logshift(G);
             std::vector<double> n(G),ip(G),shift(G),best(K);
             std::vector<unsigned char> invalid(K);
             std::vector<std::vector<int>> challengers(K);
@@ -4192,28 +4833,35 @@ static void assign_profile(int K, int D, int64_t width, int64_t G, const int64_t
                     for (int64_t g=0;g<G;++g) ip[g]=1.0/std::max(ip[g]*inv_psum,1e-300);
                 };
                 auto score=[&](int k){ return law::fits_profile(G,n.data(),ip.data(),0.0,mass(k),f); };
-                double low=std::numeric_limits<double>::infinity(), high=0;
+                const auto* stats=record.data()+(size_t)d*K;
+                bool ok=global.ok && Bound::safe(f);
                 for (int k=0;k<K;++k) {
                     invalid[k]=0; dest[k]=k; challengers[k].clear();
-                    if (active(k)) { low=std::min(low,mass(k)); high=std::max(high,mass(k)); }
+                    if (active(k) && !stats[k].ok) ok=false;
                 }
-                if (donor_shift(d,shift)<=0) continue;
-                plane.start(low,high);
+                fallback+=!ok;
+                if (donor_shift(d,shift)<=0.0) continue;
+                if (ok) for (int64_t g=0;g<G;++g) logshift[g]=std::log(shift[g]);
                 for (int k=0;k<K;++k) if (active(k)) {
                     ++rows;
-                    counts(k); profile(k); best[k]=score(k);
-                    if (plane.ok) plane.store(k,ip.data());
-                }
-                fallback+=!plane.ok;
-                for (int k=0;k<K;++k) if (active(k)) {
-                    if (plane.ok) { counts(k); law::sparse_product(plane,n.data()); }
-                    const double x=plane.ok ? std::log(mass(k))-plane.log_center : 0.0;
+                    const auto& row=stats[k];
+                    const double bottom=ok ? row.floor(mass(k),f,global.slack) : -std::numeric_limits<double>::infinity();
+                    if (trace) trace[((size_t)d*K+k)*K+k]=bottom+row.common;
+                    if (ok) {
+                        counts(k);
+                        law::tangents(global,n.data(),logshift.data(),mass(k),dots.data());
+                    }
+                    bool check=false;
                     for (int j=0;j<K;++j) if (j!=k && active(j)) {
                         ++possible;
-                        const double upper=plane.at(j,mass(k),x);
-                        if (trace) trace[((size_t)d*K+k)*K+j]=upper;
-                        if (std::isfinite(upper) && upper<best[k]) ++removed;
-                        else challengers[j].push_back(k);
+                        const double upper=ok ? global.upper(j,dots.data(),mass(k),f,stats[j]) : std::numeric_limits<double>::infinity();
+                        if (trace) trace[((size_t)d*K+k)*K+j]=upper+row.common;
+                        if (std::isfinite(upper) && upper<bottom) ++removed;
+                        else { challengers[j].push_back(k); check=true; }
+                    }
+                    if (check) {
+                        if (!ok) counts(k);
+                        profile(k); best[k]=score(k);
                     }
                 }
                 for (int j=0;j<K;++j) if (!challengers[j].empty()) {
@@ -4486,11 +5134,22 @@ extern "C" ISOCLINE_API void law_place_c(int64_t n, const int64_t* row, const in
     A.make((size_t)Q * G * K);
     #pragma omp parallel for schedule(static)
     for (int64_t g = 0; g < G; ++g) for (int j = 0; j < Q * K; ++j) A[((size_t)(j / K) * G + g) * K + j % K] = j < k ? M[g * k + j] : 0.0;
+    const auto apply = [&](int64_t a, int64_t m, const auto* cols, const auto* vals) {
+        double s[law::W], lo[law::W], hi[law::W];
+        for (int q = 0; q < Q; ++q) {
+            const double* w = &A[(size_t)q * G * K]; const int first = q * K, many = std::min(K, k - first);
+            law::row_sum(K, m, cols, vals, w, s);
+            for (int j = 0; j < K; ++j) lo[j] = hi[j] = s[j] = s[j] / L[a];
+            for (int j = 0; j < many; ++j) x[a * k + first + j] = s[j];
+            if (!reach) continue;
+            law::row_ends(m, cols, w, lo, hi);
+            for (int j = 0; j < many; ++j) { double* r = reach + (a * k + first + j) * 2; r[0] = (hi[j] - s[j]) / L[a]; r[1] = (s[j] - lo[j]) / L[a]; }
+        }
+    };
     law::Rows{ptr, index, value, wide, kind}.with([&](const auto* ix, const auto* val) {
         #pragma omp parallel
         {
             std::vector<double> y((size_t)G); std::vector<int32_t> c((size_t)G);
-            double s[law::W], lo[law::W], hi[law::W];
             #pragma omp for schedule(static)
             for (int64_t b = 0; b < (n + 255) / 256; ++b) for (int64_t i = b * 256; i < std::min(n, (b + 1) * 256); ++i) {
                 const int64_t from = ptr[row[i]], to = ptr[row[i] + 1], a = at[i];
@@ -4500,25 +5159,14 @@ extern "C" ISOCLINE_API void law_place_c(int64_t n, const int64_t* row, const in
                     x[a] = t / L[a];
                     continue;
                 }
-                auto apply = [&](int64_t m, const auto* cols, const auto* vals) {
-                    for (int q = 0; q < Q; ++q) {
-                        const double* w = &A[(size_t)q * G * K]; const int first = q * K, many = std::min(K, k - first);
-                        law::row_sum(K, m, cols, vals, w, s);
-                        for (int j = 0; j < K; ++j) lo[j] = hi[j] = s[j] = s[j] / L[a];
-                        for (int j = 0; j < many; ++j) x[a * k + first + j] = s[j];
-                        if (!reach) continue;
-                        law::row_ends(m, cols, w, lo, hi);
-                        for (int j = 0; j < many; ++j) { double* r = reach + (a * k + first + j) * 2; r[0] = (hi[j] - s[j]) / L[a]; r[1] = (s[j] - lo[j]) / L[a]; }
-                    }
-                };
                 if constexpr (sizeof(*ix) == 2 && sizeof(*val) == 1) {
                     if (!std::memchr(val + from, 0, (size_t)(to - from))) {
-                        apply(to - from, ix + from, val + from);
+                        apply(a, to - from, ix + from, val + from);
                         continue;
                     }
                 }
                 const int64_t m = law::read_row(ix, val, from, to, c.data(), y.data());
-                apply(m, c.data(), y.data());
+                apply(a, m, c.data(), y.data());
             }
         }
     });
@@ -4790,6 +5438,55 @@ extern "C" ISOCLINE_API void iso_csr_accum_disp_indexed_c(
 // Evaluates each gene g strictly against its OWN multi-state null curve rE[g]
 // at its OWN observed summed evidence T_obs[g] — zero cross-gene pooling!
 // =========================================================================
+namespace law {
+// Directions share the same radius list, but not the values queried on it.
+// Search W directions in parallel; do not construct unused entries of a grid.
+LAW_SIMD static void crossing(int n,int z,const double* a,const float* curves,
+                              const int* on,int np,const double* pos,int R,
+                              const double* rad,const double* ls,double t,double* lp) {
+    const V last=all(np-1.000001);
+    int l[W]{},r[W];
+    double request[W],s[W],left[W],right[W];
+    for (int i=0;i<W;++i) r[i]=R-1;
+    for (int phase=-2;;++phase) {
+        bool live=false;
+        for (int i=0;i<W;++i) {
+            const int mid=l[i]+(r[i]-l[i])/2;
+            request[i]=rad[phase<0 ? (phase==-2 ? 0 : R-1) : mid];
+            live=live || (r[i]-l[i]>1);
+        }
+        if (phase>=0 && !live) break;
+        const V at=get(request);
+        V y=all(0.0);
+        for (int c=0;c<n;++c) {
+            const V x=between(pos,get(a+(size_t)c*W)*at,last);
+            const V v=between(curves+(size_t)on[c]*z,x,last);
+            y+=v*v;
+        }
+        put(s,y);
+        for (int i=0;i<W;++i) {
+            if (phase==-2) left[i]=s[i];
+            else if (phase==-1) {
+                right[i]=s[i];
+                if (R==1 || t<=left[i] || t>=right[i]) {
+                    lp[i]=t<=left[i] ? 0.0 : ls[R-1];
+                    r[i]=l[i];
+                }
+            } else if (r[i]-l[i]>1) {
+                const int mid=l[i]+(r[i]-l[i])/2;
+                if (s[i]<t) {l[i]=mid; left[i]=s[i];}
+                else {r[i]=mid; right[i]=s[i];}
+            }
+        }
+    }
+    for (int i=0;i<W;++i) if (l[i]!=r[i]) {
+        const double diff=right[i]-left[i];
+        const double frac=diff>1e-300 ? (t-left[i])/diff : 0.0;
+        lp[i]=ls[l[i]]+frac*(ls[r[i]]-ls[l[i]]);
+    }
+}
+}  // namespace law
+
 extern "C" ISOCLINE_API void law_sum_own_c(
     int N, int64_t G, const int64_t* dims, int Z, int R, int ndir,
     const float* rE, const uint8_t* has, const double* share,
@@ -4797,14 +5494,14 @@ extern "C" ISOCLINE_API void law_sum_own_c(
     const double* rad, const double* lsurv,
     const int64_t* ident, int64_t seed, const double* T_obs, double* p_out
 ) {
-    const int q = (int)dims[0], Rw = (R + law::W - 1) / law::W * law::W;
-    std::vector<double> radii(rad, rad + R);
-    radii.resize((size_t)Rw, rad[R - 1]);
+    const int q = (int)dims[0];
+    using law::W;
     const double stretch = 4.0, inv = (np - 1) / zmax;
+#ifdef _OPENMP
     #pragma omp parallel
     {
         const law::ThreadNoSubnormals guard;
-        std::vector<double> u((size_t)N * q), a(N), s(Rw), Q((size_t)N * N);
+        std::vector<double> u((size_t)N * q), a((size_t)N*W), Q((size_t)N * N);
         std::vector<int> on(N), with(q);
         #pragma omp for schedule(dynamic, 32)
         for (int64_t g = 0; g < G; ++g) {
@@ -4821,7 +5518,7 @@ extern "C" ISOCLINE_API void law_sum_own_c(
                     if (i != j) Q[(size_t)j * n + i] = 0.0;
                 }
             const double tg = T_obs[g];
-            double p_acc = 0.0;
+            double p_acc=0.0, weight[W], lp[W];
             for (int h = 0; h < ndir; ++h) {
                 const uint64_t key = (uint64_t)seed + ((uint64_t)ident[g] * (uint64_t)ndir + (uint64_t)h) * (uint64_t)(2 * N * q + 2);
                 for (int e = 0; e < q; ++e)
@@ -4849,33 +5546,94 @@ extern "C" ISOCLINE_API void law_sum_own_c(
                     const int dc = (int)dims[on[c]];
                     double p2 = 0.0;
                     for (int e = 0; e < dc; ++e) { double pr = 0.0; for (int i = 0; i <= c; ++i) pr += u[e * n + i] * ax[i]; p2 += pr * pr; }
-                    a[c] = std::sqrt(p2);
-                    den += 0.5 / n / std::pow(stretch, dc) * std::pow(1.0 - p2 * (1.0 - 1.0 / (stretch * stretch)), -0.5 * M);
+                    a[(size_t)c*W+h%W]=std::sqrt(p2)*inv;
+                    den += std::ldexp(0.5 / n, -2 * dc) * std::exp(-0.5 * M * std::log(std::max(1.0 - p2 * 0.9375, 1e-30)));
                 }
-                const double w = 1.0 / (den * ndir);
-                std::fill(s.begin(), s.end(), 0.0);
-                for (int c = 0; c < n; ++c) law::evidence_at(Rw, a[c] * inv, radii.data(), pos, np, rE + ((size_t)g * N + on[c]) * Z, s.data());
-                // Binary search gene g's OWN radial curve s[0..R-1] for tg!
-                double lp;
-                if (tg <= s[0]) {
-                    lp = 0.0;
-                } else if (tg >= s[R - 1]) {
-                    lp = ls[R - 1];
-                } else {
-                    int lo = 0, hi = R - 1;
-                    while (hi - lo > 1) {
-                        const int mid = (lo + hi) >> 1;
-                        if (s[mid] < tg) lo = mid; else hi = mid;
+                weight[h%W]=1.0/(den*ndir);
+                const int used=h%W+1;
+                if (used==W || h+1==ndir) {
+                    if (used<W) for (int c=0;c<n;++c) {
+                        double* row=a.data()+(size_t)c*W;
+                        std::fill(row+used,row+W,row[0]);
                     }
-                    const double ds = s[hi] - s[lo];
-                    const double frac = ds > 1e-300 ? (tg - s[lo]) / ds : 0.0;
-                    lp = ls[lo] + frac * (ls[hi] - ls[lo]);
+                    law::crossing(n,Z,a.data(),rE+(size_t)g*N*Z,on.data(),np,pos,R,rad,ls,tg,lp);
+                    for (int i=0;i<used;++i) p_acc+=weight[i]*std::exp(lp[i]);
                 }
-                p_acc += w * std::exp(lp);
             }
             p_out[g] = std::min(std::max(p_acc, 1e-300), 1.0);
         }
     }
+#else
+    law_mt::run_workers((int64_t)(G), 16, [&](int, int, auto&& _mt_next) {
+
+        const law::ThreadNoSubnormals guard;
+        std::vector<double> u((size_t)N * q), a((size_t)N*W), Q((size_t)N * N);
+        std::vector<int> on(N), with(q);
+        _mt_next([&](int64_t _mt_lo, int64_t _mt_hi) {
+            for (int64_t g = (int64_t)_mt_lo; g < (int64_t)_mt_hi; ++g) {
+
+            int n = 0, M = 0;
+            std::fill(with.begin(), with.end(), 0);
+            for (int i = 0; i < N; ++i) if (has[g * N + i]) { on[n++] = i; M += (int)dims[i]; for (int e = 0; e < (int)dims[i]; ++e) ++with[e]; }
+            if (!n) { p_out[g] = 1.0; continue; }
+            const double* ls = lsurv + (size_t)(M - 1) * R;
+            for (int i = 0; i < n; ++i)
+                for (int j = 0; j <= i; ++j) {
+                    double t = i == j ? 1.0 : std::sqrt(share[g * N + on[i]] * share[g * N + on[j]]) * corr[(size_t)on[i] * N + on[j]];
+                    for (int k = 0; k < j; ++k) t -= Q[(size_t)i * n + k] * Q[(size_t)j * n + k];
+                    Q[(size_t)i * n + j] = i == j ? std::sqrt(std::max(t, 1e-6)) : t / Q[(size_t)j * n + j];
+                    if (i != j) Q[(size_t)j * n + i] = 0.0;
+                }
+            const double tg = T_obs[g];
+            double p_acc=0.0, weight[W], lp[W];
+            for (int h = 0; h < ndir; ++h) {
+                const uint64_t key = (uint64_t)seed + ((uint64_t)ident[g] * (uint64_t)ndir + (uint64_t)h) * (uint64_t)(2 * N * q + 2);
+                for (int e = 0; e < q; ++e)
+                    for (int i = 0; i < n; ++i) {
+                        const int c = e * n + i;
+                        u[c] = i < with[e] ? std::sqrt(-2.0 * std::log(law::unit64(key + 2 * c))) * std::cos(6.28318530717958647693 * law::unit64(key + 2 * c + 1)) : 0.0;
+                    }
+                const double pick = law::unit64(key + 2 * N * q) * 2.0;
+                if (pick >= 1.0) {
+                    const int c = std::min((int)((pick - 1.0) * n), n - 1);
+                    const double* ax = &Q[(size_t)c * n];
+                    for (int e = 0; e < (int)dims[on[c]]; ++e) {
+                        double pr = 0.0;
+                        for (int i = 0; i <= c; ++i) pr += u[e * n + i] * ax[i];
+                        for (int i = 0; i <= c; ++i) u[e * n + i] += (stretch - 1.0) * pr * ax[i];
+                    }
+                }
+                double nn = 0.0;
+                for (int i = 0; i < n * q; ++i) nn += u[i] * u[i];
+                nn = 1.0 / std::sqrt(nn);
+                for (int i = 0; i < n * q; ++i) u[i] *= nn;
+                double den = 0.5;
+                for (int c = 0; c < n; ++c) {
+                    const double* ax = &Q[(size_t)c * n];
+                    const int dc = (int)dims[on[c]];
+                    double p2 = 0.0;
+                    for (int e = 0; e < dc; ++e) { double pr = 0.0; for (int i = 0; i <= c; ++i) pr += u[e * n + i] * ax[i]; p2 += pr * pr; }
+                    a[(size_t)c*W+h%W]=std::sqrt(p2)*inv;
+                    den += std::ldexp(0.5 / n, -2 * dc) * std::exp(-0.5 * M * std::log(std::max(1.0 - p2 * 0.9375, 1e-30)));
+                }
+                weight[h%W]=1.0/(den*ndir);
+                const int used=h%W+1;
+                if (used==W || h+1==ndir) {
+                    if (used<W) for (int c=0;c<n;++c) {
+                        double* row=a.data()+(size_t)c*W;
+                        std::fill(row+used,row+W,row[0]);
+                    }
+                    law::crossing(n,Z,a.data(),rE+(size_t)g*N*Z,on.data(),np,pos,R,rad,ls,tg,lp);
+                    for (int i=0;i<used;++i) p_acc+=weight[i]*std::exp(lp[i]);
+                }
+            }
+            p_out[g] = std::min(std::max(p_acc, 1e-300), 1.0);
+        
+            }
+        });
+
+        });
+#endif
 }
 
 // =========================================================================
@@ -5089,11 +5847,103 @@ static bool invert_sym_pd(int p, const double* A, double* F) {
     return true;
 }
 
-template<bool paired> static void robust_variance(
+
+// Exact dimensionless FWL directional replication factor (1 - 1/D) / (1 - sum_d s_d^2) >= 1.0
+// Fused per-gene inside robust_variance (0 extra heap allocations, 1e-14 parity with Python _fwl_replication_scale).
+static inline double compute_fwl_scale_gene(
+    int D, int p, int q, const double* X, const double* w_fwl, const double* y1,
+    std::vector<double>& H0, std::vector<double>& rhs, std::vector<double>& g0
+) {
+    const int p0 = p - q;
+    if (D <= 1 || p0 <= 0) return 1.0;
+    double tot = 0.0;
+    double s2_sum = 0.0;
+    if (p0 == 1) {
+        double h00 = 1e-12, r0 = 0.0;
+        for (int d = 0; d < D; ++d) {
+            const double x0 = X[(size_t)d * p];
+            const double wd = w_fwl[d];
+            h00 += wd * x0 * x0;
+            r0  += wd * x0 * y1[d];
+        }
+        const double coef0 = r0 / h00;
+        for (int d = 0; d < D; ++d) {
+            const double res = y1[d] - X[(size_t)d * p] * coef0;
+            const double ub2 = std::max(w_fwl[d], 0.0) * res * res;
+            tot += ub2;
+            s2_sum += ub2 * ub2;
+        }
+    } else {
+        std::fill(H0.begin(), H0.end(), 0.0);
+        std::fill(rhs.begin(), rhs.end(), 0.0);
+        for (int d = 0; d < D; ++d) {
+            const double* xd = X + (size_t)d * p;
+            const double wd = w_fwl[d];
+            const double wy = wd * y1[d];
+            for (int i = 0; i < p0; ++i) {
+                const double wxi = wd * xd[i];
+                rhs[i] += wy * xd[i];
+                for (int j = 0; j <= i; ++j) H0[(size_t)i * p0 + j] += wxi * xd[j];
+            }
+        }
+        for (int i = 0; i < p0; ++i) {
+            H0[(size_t)i * p0 + i] += 1e-10;
+            for (int j = i + 1; j < p0; ++j) H0[(size_t)i * p0 + j] = H0[(size_t)j * p0 + i];
+        }
+        // Cholesky solve H0 * g0 = rhs (H0 is SPD with +1e-10 ridge!)
+        bool ok_chol = true;
+        for (int i = 0; i < p0; ++i) {
+            for (int j = 0; j <= i; ++j) {
+                double s = H0[(size_t)i * p0 + j];
+                for (int k = 0; k < j; ++k) s -= H0[(size_t)i * p0 + k] * H0[(size_t)j * p0 + k];
+                if (i == j) {
+                    if (s <= 1e-30) { ok_chol = false; break; }
+                    H0[(size_t)i * p0 + i] = std::sqrt(s);
+                } else {
+                    H0[(size_t)i * p0 + j] = s / H0[(size_t)j * p0 + j];
+                }
+            }
+            if (!ok_chol) break;
+        }
+        if (!ok_chol) {
+            std::fill(g0.begin(), g0.end(), 0.0);
+        } else {
+            for (int i = 0; i < p0; ++i) {
+                double s = rhs[i];
+                for (int k = 0; k < i; ++k) s -= H0[(size_t)i * p0 + k] * g0[k];
+                g0[i] = s / H0[(size_t)i * p0 + i];
+            }
+            for (int i = p0 - 1; i >= 0; --i) {
+                double s = g0[i];
+                for (int k = i + 1; k < p0; ++k) s -= H0[(size_t)k * p0 + i] * g0[k];
+                g0[i] = s / H0[(size_t)i * p0 + i];
+            }
+        }
+        for (int d = 0; d < D; ++d) {
+            const double* xd = X + (size_t)d * p;
+            double fit0 = 0.0;
+            for (int i = 0; i < p0; ++i) fit0 += xd[i] * g0[i];
+            const double res = y1[d] - fit0;
+            const double ub2 = std::max(w_fwl[d], 0.0) * res * res;
+            tot += ub2;
+            s2_sum += ub2 * ub2;
+        }
+    }
+    if (tot <= 1e-18) return 1.0;
+    const double sum_s2 = s2_sum / (tot * tot);
+    const double one_minus_h = std::max(1.0 - sum_s2, 1e-6);
+    const double unif = 1.0 - 1.0 / (double)D;
+    double sc = unif / one_minus_h;
+    if (sc < 1.0) sc = 1.0;
+    else if (sc > 1e6) sc = 1e6;
+    return sc;
+}
+
+template<bool paired, bool reuse = false> static void robust_variance(
     int D, int64_t G, int p, int q,
     const double* C_mat, const double* LL, const double* X, const double* coef, const double* E_vec,
     const double* off, const double* pc, const double* wt,
-    double* R_out, double* nu_out, uint8_t* ok_out, const law::PairTable* table, const int64_t* at
+    double* R_out, double* nu_out, uint8_t* ok_out, const law::PairTable* table, const int64_t* at, law::Node* retired = nullptr, double* fwl_out = nullptr
 ) {
     // 100% deterministic across thread counts & schedules (zero omp critical floating-point race!)
     std::vector<double> phi_d((size_t)D, 1.0);
@@ -5101,16 +5951,21 @@ template<bool paired> static void robust_variance(
     const int64_t n_blk = std::min<int64_t>(G, 64);
     std::vector<double> thr_sum_r2((size_t)n_blk * D, 0.0);
     std::vector<int64_t> thr_cnt_d((size_t)n_blk * D, 0);
-    const bool cache_w = !paired && ((size_t)G * (size_t)D <= (size_t)16000000ULL);
+    const bool cache_w = !paired && !reuse && ((size_t)G * ((size_t)D + (size_t)p * (size_t)p) <= (size_t)16000000ULL);
     std::vector<double> W_buf(cache_w ? (size_t)G * (size_t)D : 0);
-    std::vector<double> H_buf(cache_w ? (size_t)G * (size_t)D : 0);
-    std::vector<double> B2_buf(cache_w ? (size_t)G * (size_t)D : 0);
-    std::vector<double> F_buf(cache_w ? (size_t)G * (size_t)p * (size_t)p : 0);
+    const auto tile = [D](int64_t g, int d) {
+        return ((size_t)(g / law::W) * D + d) * law::W + (g % law::W);
+    };
 
+#ifdef _OPENMP
     #pragma omp parallel
     {
         const law::ThreadNoSubnormals guard;
         std::vector<double> s_d(D), w_d(D), h_d(D);
+        const int p0_fwl = std::max(p - q, 1);
+        std::vector<double> fwl_w(fwl_out && !paired ? D : 0), fwl_y1(fwl_out && !paired ? D : 0);
+        std::vector<double> fwl_H0(fwl_out && !paired ? (size_t)p0_fwl * p0_fwl : 0);
+        std::vector<double> fwl_rhs(fwl_out && !paired ? p0_fwl : 0), fwl_g0(fwl_out && !paired ? p0_fwl : 0);
         std::vector<double> I_mat((size_t)p * p), F_mat((size_t)p * p);
 
         #pragma omp for schedule(dynamic, 1)
@@ -5132,7 +5987,18 @@ template<bool paired> static void robust_variance(
                 if constexpr (paired) eta += (*col)[a].log_mean; else if (off) eta += off[(size_t)d * G + g];
                 const double mu0 = std::exp(std::min(eta, 40.0));
                 const double phi = std::max(Eg + (paired ? (*col)[a].cell : pc ? pc[(size_t)d * G + g] : 0.0), 0.0);
-                const double cval = paired ? law::even_count((*col)[a].count) : C_mat[(size_t)d * G + g];
+                if constexpr (!paired) {
+                    if (fwl_out) {
+                        const double mu_cl = std::exp(std::max(-35.0, std::min(eta, 35.0)));
+                        double wf = mu_cl / std::max(1.0 + phi * mu_cl, 1e-30);
+                        if (wt) wf *= wt[(size_t)d * G + g];
+                        fwl_w[d] = wf;
+                        double yb = 0.0;
+                        for (int j = p - q; j < p; ++j) yb += xd[j] * cg[j];
+                        fwl_y1[d] = yb;
+                    }
+                }
+                const double cval = paired ? law::even_count((*col)[a].count) : reuse ? retired->c[tile(g, d)] : C_mat[(size_t)d * G + g];
                 double sv, mu_u;
                 if (phi > 1e-12) {
                     const double iphi = 1.0 / phi;
@@ -5159,7 +6025,8 @@ template<bool paired> static void robust_variance(
                     wv *= wmult; sv *= wmult;
                 }
                 s_d[d] = sv; w_d[d] = wv;
-                if (cache_w) W_buf[(size_t)g * D + d] = wv;
+                if constexpr (reuse) retired->pc[(size_t)g * D + d] = wv;
+                else if (cache_w) W_buf[(size_t)g * D + d] = wv;
                 for (int i = 0; i < p; ++i) {
                     const double wxi = wv * xd[i];
                     for (int j = 0; j <= i; ++j) I_mat[(size_t)i * p + j] += wxi * xd[j];
@@ -5170,6 +6037,9 @@ template<bool paired> static void robust_variance(
                 I_mat[(size_t)i * p + i] = diag + std::max(1e-10, 1e-12 * diag);
                 for (int j = 0; j < i; ++j) I_mat[(size_t)j * p + i] = I_mat[(size_t)i * p + j];
             }
+            if constexpr (!paired) {
+                if (fwl_out) fwl_out[g] = compute_fwl_scale_gene(D, p, q, X, fwl_w.data(), fwl_y1.data(), fwl_H0, fwl_rhs, fwl_g0);
+            }
             if (!invert_sym_pd(p, I_mat.data(), F_mat.data())) {
                 R_out[g] = 1.0; ok_out[g] = 0; continue;
             }
@@ -5178,20 +6048,16 @@ template<bool paired> static void robust_variance(
             if (v_mod <= 1e-15) {
                 R_out[g] = 1.0; ok_out[g] = 0; continue;
             }
-            if (cache_w) std::memcpy(F_buf.data() + (size_t)g * p * p, F_mat.data(), (size_t)p * p * sizeof(double));
-            double* hg_buf = cache_w ? H_buf.data() + (size_t)g * D : nullptr;
-            double* b2_buf = cache_w ? B2_buf.data() + (size_t)g * D : nullptr;
             double ident_num = 0.0, v_cr2 = 0.0;
             for (int a = 0; a < rows; ++a) {
                 const int d = paired ? (*col)[a].donor : a;
                 const double* xd = X + (size_t)d * p;
                 double qf = 0.0;
                 for (int i = 0; i < p; ++i) {
+                    double fi = 0.0;
                     const double* Fi = F_mat.data() + (size_t)i * p;
-                    const double xi = xd[i];
-                    double off_s = 0.0;
-                    for (int j = 0; j < i; ++j) off_s += Fi[j] * xd[j];
-                    qf += xi * (Fi[i] * xi + 2.0 * off_s);
+                    for (int j = 0; j < p; ++j) fi += Fi[j] * xd[j];
+                    qf += xd[i] * fi;
                 }
                 double hd = w_d[d] * qf;
                 if (hd < 0.0) hd = 0.0; else if (hd > 1.0) hd = 1.0;
@@ -5204,9 +6070,9 @@ template<bool paired> static void robust_variance(
                     b2 += bc * bc;
                 }
                 const double omh = 1.0 - hd;
-                if (cache_w) {
-                    hg_buf[d] = hd;
-                    b2_buf[d] = omh > 1e-4 ? (b2 / omh) * w_d[d] : 0.0;
+                if constexpr (reuse) {
+                    retired->u[(size_t)d * G + g] = hd;
+                    retired->c[tile(g, d)] = omh > 1e-4 ? (b2 / omh) * w_d[d] : 0.0;
                 }
                 if (omh > 1e-4) {
                     ident_num += b2 * w_d[d];
@@ -5231,6 +6097,151 @@ template<bool paired> static void robust_variance(
         }
         }
     }
+#else
+    law_mt::run_workers((int64_t)(n_blk), 1, [&](int, int, auto&& _mt_next) {
+
+        const law::ThreadNoSubnormals guard;
+        std::vector<double> s_d(D), w_d(D), h_d(D);
+        const int p0_fwl = std::max(p - q, 1);
+        std::vector<double> fwl_w(fwl_out && !paired ? D : 0), fwl_y1(fwl_out && !paired ? D : 0);
+        std::vector<double> fwl_H0(fwl_out && !paired ? (size_t)p0_fwl * p0_fwl : 0);
+        std::vector<double> fwl_rhs(fwl_out && !paired ? p0_fwl : 0), fwl_g0(fwl_out && !paired ? p0_fwl : 0);
+        std::vector<double> I_mat((size_t)p * p), F_mat((size_t)p * p);
+
+        _mt_next([&](int64_t _mt_lo, int64_t _mt_hi) {
+            for (int64_t blk = (int64_t)_mt_lo; blk < (int64_t)_mt_hi; ++blk) {
+
+            double* loc_sum_r2 = thr_sum_r2.data() + (size_t)blk * D;
+            int64_t* loc_cnt_d = thr_cnt_d.data() + (size_t)blk * D;
+            const int64_t g0 = (blk * G) / n_blk, g1 = ((blk + 1) * G) / n_blk;
+            for (int64_t g = g0; g < g1; ++g) {
+            const law::PairColumn* col = paired ? &(*table)[at[g]] : nullptr;
+            const int rows = paired ? (int)col->size() : D;
+            const double Eg = E_vec[g];
+            const double* cg = coef + (size_t)g * p;
+            std::fill(I_mat.begin(), I_mat.end(), 0.0);
+            for (int a = 0; a < rows; ++a) {
+                const int d = paired ? (*col)[a].donor : a;
+                const double* xd = X + (size_t)d * p;
+                double eta = LL[d];
+                for (int j = 0; j < p; ++j) eta += xd[j] * cg[j];
+                if constexpr (paired) eta += (*col)[a].log_mean; else if (off) eta += off[(size_t)d * G + g];
+                const double mu0 = std::exp(std::min(eta, 40.0));
+                const double phi = std::max(Eg + (paired ? (*col)[a].cell : pc ? pc[(size_t)d * G + g] : 0.0), 0.0);
+                if constexpr (!paired) {
+                    if (fwl_out) {
+                        const double mu_cl = std::exp(std::max(-35.0, std::min(eta, 35.0)));
+                        double wf = mu_cl / std::max(1.0 + phi * mu_cl, 1e-30);
+                        if (wt) wf *= wt[(size_t)d * G + g];
+                        fwl_w[d] = wf;
+                        double yb = 0.0;
+                        for (int j = p - q; j < p; ++j) yb += xd[j] * cg[j];
+                        fwl_y1[d] = yb;
+                    }
+                }
+                const double cval = paired ? law::even_count((*col)[a].count) : reuse ? retired->c[tile(g, d)] : C_mat[(size_t)d * G + g];
+                double sv, mu_u;
+                if (phi > 1e-12) {
+                    const double iphi = 1.0 / phi;
+                    double u = (cval - mu0) / std::max(iphi + mu0, 1e-30);
+                    if (u > 10.0) u = 10.0; else if (u < -10.0) u = -10.0;
+                    for (int it = 0; it < 6; ++it) {
+                        const double cu = u > 20.0 ? 20.0 : (u < -20.0 ? -20.0 : u);
+                        const double em = mu0 * std::exp(cu);
+                        double st = (u * iphi + em - cval) / std::max(iphi + em, 1e-30);
+                        if (st > 2.0) st = 2.0; else if (st < -2.0) st = -2.0;
+                        u -= st;
+                        if (std::fabs(st) < 1e-11) break;
+                    }
+                    const double cu = u > 20.0 ? 20.0 : (u < -20.0 ? -20.0 : u);
+                    mu_u = mu0 * std::exp(cu);
+                    sv = u * iphi;
+                } else {
+                    mu_u = mu0;
+                    sv = cval - mu0;
+                }
+                double wv = mu_u / (1.0 + phi * mu_u);
+                if (wt) {
+                    const double wmult = wt[(size_t)d * G + g];
+                    wv *= wmult; sv *= wmult;
+                }
+                s_d[d] = sv; w_d[d] = wv;
+                if constexpr (reuse) retired->pc[(size_t)g * D + d] = wv;
+                else if (cache_w) W_buf[(size_t)g * D + d] = wv;
+                for (int i = 0; i < p; ++i) {
+                    const double wxi = wv * xd[i];
+                    for (int j = 0; j <= i; ++j) I_mat[(size_t)i * p + j] += wxi * xd[j];
+                }
+            }
+            for (int i = 0; i < p; ++i) {
+                const double diag = I_mat[(size_t)i * p + i];
+                I_mat[(size_t)i * p + i] = diag + std::max(1e-10, 1e-12 * diag);
+                for (int j = 0; j < i; ++j) I_mat[(size_t)j * p + i] = I_mat[(size_t)i * p + j];
+            }
+            if constexpr (!paired) {
+                if (fwl_out) fwl_out[g] = compute_fwl_scale_gene(D, p, q, X, fwl_w.data(), fwl_y1.data(), fwl_H0, fwl_rhs, fwl_g0);
+            }
+            if (!invert_sym_pd(p, I_mat.data(), F_mat.data())) {
+                R_out[g] = 1.0; ok_out[g] = 0; continue;
+            }
+            double v_mod = 0.0;
+            for (int j = p - q; j < p; ++j) v_mod += F_mat[(size_t)j * p + j];
+            if (v_mod <= 1e-15) {
+                R_out[g] = 1.0; ok_out[g] = 0; continue;
+            }
+            double ident_num = 0.0, v_cr2 = 0.0;
+            for (int a = 0; a < rows; ++a) {
+                const int d = paired ? (*col)[a].donor : a;
+                const double* xd = X + (size_t)d * p;
+                double qf = 0.0;
+                for (int i = 0; i < p; ++i) {
+                    double fi = 0.0;
+                    const double* Fi = F_mat.data() + (size_t)i * p;
+                    for (int j = 0; j < p; ++j) fi += Fi[j] * xd[j];
+                    qf += xd[i] * fi;
+                }
+                double hd = w_d[d] * qf;
+                if (hd < 0.0) hd = 0.0; else if (hd > 1.0) hd = 1.0;
+                h_d[d] = hd;
+                double b2 = 0.0;
+                for (int c = p - q; c < p; ++c) {
+                    double bc = 0.0;
+                    const double* Fc = F_mat.data() + (size_t)c * p;
+                    for (int j = 0; j < p; ++j) bc += Fc[j] * xd[j];
+                    b2 += bc * bc;
+                }
+                const double omh = 1.0 - hd;
+                if constexpr (reuse) {
+                    retired->u[(size_t)d * G + g] = hd;
+                    retired->c[tile(g, d)] = omh > 1e-4 ? (b2 / omh) * w_d[d] : 0.0;
+                }
+                if (omh > 1e-4) {
+                    ident_num += b2 * w_d[d];
+                    v_cr2 += b2 * s_d[d] * s_d[d] / omh;
+                }
+            }
+            if (ident_num / v_mod <= 0.85) {
+                R_out[g] = 1.0; ok_out[g] = 0; continue;
+            }
+            R_out[g] = v_cr2 / v_mod;
+            ok_out[g] = 1;
+            for (int a = 0; a < rows; ++a) {
+                const int d = paired ? (*col)[a].donor : a;
+                const double omh = 1.0 - h_d[d];
+                if (w_d[d] > 1e-12 && omh > 1e-4) {
+                    double r2 = (s_d[d] * s_d[d]) / std::max(w_d[d] * omh, 1e-300);
+                    if (r2 > 100.0) r2 = 100.0;
+                    loc_sum_r2[d] += r2;
+                    ++loc_cnt_d[d];
+                }
+            }
+        }
+        
+            }
+        });
+
+        });
+#endif
     for (int d = 0; d < D; ++d) {
         double sr = 0.0; int64_t cd = 0;
         for (int64_t t = 0; t < n_blk; ++t) { sr += thr_sum_r2[(size_t)t * D + d]; cd += thr_cnt_d[(size_t)t * D + d]; }
@@ -5239,6 +6250,7 @@ template<bool paired> static void robust_variance(
     }
 
     const double max_nu = (double)std::max(D - p, 1);
+#ifdef _OPENMP
     #pragma omp parallel
     {
         const law::ThreadNoSubnormals guard;
@@ -5250,26 +6262,20 @@ template<bool paired> static void robust_variance(
             const law::PairColumn* col = paired ? &(*table)[at[g]] : nullptr;
             const int rows = paired ? (int)col->size() : D;
             if (!ok_out[g]) { nu_out[g] = max_nu; continue; }
-            double tr_G = 0.0, tr_diag = 0.0;
-            std::fill(M_mat.begin(), M_mat.end(), 0.0);
-            if (cache_w) {
-                const double* wg = W_buf.data() + (size_t)g * D;
-                const double* hg = H_buf.data() + (size_t)g * D;
-                const double* b2g = B2_buf.data() + (size_t)g * D;
-                std::memcpy(F_mat.data(), F_buf.data() + (size_t)g * p * p, (size_t)p * p * sizeof(double));
-                for (int d = 0; d < D; ++d) {
-                    const double hd = hg[d], omh = 1.0 - hd, b2h = b2g[d] * phi_d[d];
-                    tr_G += b2h * omh;
-                    tr_diag += b2h * b2h * (1.0 - 2.0 * hd);
-                    const double mw = b2h * wg[d];
+            std::fill(I_mat.begin(), I_mat.end(), 0.0);
+            if (reuse || cache_w) {
+                const double* wg = reuse ? &retired->pc[(size_t)g * D] : W_buf.data() + (size_t)g * D;
+                for (int a = 0; a < rows; ++a) {
+                    const int d = paired ? (*col)[a].donor : a;
+                    const double wv = wg[d];
+                    w_d[d] = wv;
                     const double* xd = X + (size_t)d * p;
                     for (int i = 0; i < p; ++i) {
-                        const double mxi = mw * xd[i];
-                        for (int j = 0; j <= i; ++j) M_mat[(size_t)i * p + j] += mxi * xd[j];
+                        const double wxi = wv * xd[i];
+                        for (int j = 0; j <= i; ++j) I_mat[(size_t)i * p + j] += wxi * xd[j];
                     }
                 }
             } else {
-                std::fill(I_mat.begin(), I_mat.end(), 0.0);
                 const double Eg = E_vec[g];
                 const double* cg = coef + (size_t)g * p;
                 for (int a = 0; a < rows; ++a) {
@@ -5280,7 +6286,7 @@ template<bool paired> static void robust_variance(
                     if constexpr (paired) eta += (*col)[a].log_mean; else if (off) eta += off[(size_t)d * G + g];
                     const double mu0 = std::exp(std::min(eta, 40.0));
                     const double phi = std::max(Eg + (paired ? (*col)[a].cell : pc ? pc[(size_t)d * G + g] : 0.0), 0.0);
-                    const double cval = paired ? law::even_count((*col)[a].count) : C_mat[(size_t)d * G + g];
+                    const double cval = paired ? law::even_count((*col)[a].count) : reuse ? retired->c[tile(g, d)] : C_mat[(size_t)d * G + g];
                     double mu_u = mu0;
                     if (phi > 1e-12) {
                         const double iphi = 1.0 / phi;
@@ -5305,34 +6311,43 @@ template<bool paired> static void robust_variance(
                         for (int j = 0; j <= i; ++j) I_mat[(size_t)i * p + j] += wxi * xd[j];
                     }
                 }
+            }
             for (int i = 0; i < p; ++i) {
                 const double diag = I_mat[(size_t)i * p + i];
                 I_mat[(size_t)i * p + i] = diag + std::max(1e-10, 1e-12 * diag);
                 for (int j = 0; j < i; ++j) I_mat[(size_t)j * p + i] = I_mat[(size_t)i * p + j];
             }
             if (!invert_sym_pd(p, I_mat.data(), F_mat.data())) { nu_out[g] = max_nu; continue; }
+            double tr_G = 0.0, tr_diag = 0.0;
+            std::fill(M_mat.begin(), M_mat.end(), 0.0);
             for (int a = 0; a < rows; ++a) {
                 const int d = paired ? (*col)[a].donor : a;
                 const double* xd = X + (size_t)d * p;
-                double qf = 0.0;
-                for (int i = 0; i < p; ++i) {
-                    const double* Fi = F_mat.data() + (size_t)i * p;
-                    const double xi = xd[i];
-                    double off_s = 0.0;
-                    for (int j = 0; j < i; ++j) off_s += Fi[j] * xd[j];
-                    qf += xi * (Fi[i] * xi + 2.0 * off_s);
+                double hd, omh, b2h;
+                if constexpr (reuse) {
+                    hd = retired->u[(size_t)d * G + g];
+                    omh = 1.0 - hd;
+                    b2h = retired->c[tile(g, d)] * phi_d[d];
+                } else {
+                    double qf = 0.0;
+                    for (int i = 0; i < p; ++i) {
+                        double fi = 0.0;
+                        const double* Fi = F_mat.data() + (size_t)i * p;
+                        for (int j = 0; j < p; ++j) fi += Fi[j] * xd[j];
+                        qf += xd[i] * fi;
+                    }
+                    hd = w_d[d] * qf;
+                    if (hd < 0.0) hd = 0.0; else if (hd > 1.0) hd = 1.0;
+                    omh = 1.0 - hd;
+                    double b2 = 0.0;
+                    for (int c = p - q; c < p; ++c) {
+                        double bc = 0.0;
+                        const double* Fc = F_mat.data() + (size_t)c * p;
+                        for (int j = 0; j < p; ++j) bc += Fc[j] * xd[j];
+                        b2 += bc * bc;
+                    }
+                    b2h = omh > 1e-4 ? (b2 / omh) * w_d[d] * phi_d[d] : 0.0;
                 }
-                double hd = w_d[d] * qf;
-                if (hd < 0.0) hd = 0.0; else if (hd > 1.0) hd = 1.0;
-                const double omh = 1.0 - hd;
-                double b2 = 0.0;
-                for (int c = p - q; c < p; ++c) {
-                    double bc = 0.0;
-                    const double* Fc = F_mat.data() + (size_t)c * p;
-                    for (int j = 0; j < p; ++j) bc += Fc[j] * xd[j];
-                    b2 += bc * bc;
-                }
-                const double b2h = omh > 1e-4 ? (b2 / omh) * w_d[d] * phi_d[d] : 0.0;
                 tr_G += b2h * omh;
                 tr_diag += b2h * b2h * (1.0 - 2.0 * hd);
                 const double mw = b2h * w_d[d];
@@ -5340,7 +6355,6 @@ template<bool paired> static void robust_variance(
                     const double mxi = mw * xd[i];
                     for (int j = 0; j <= i; ++j) M_mat[(size_t)i * p + j] += mxi * xd[j];
                 }
-            }
             }
             for (int i = 0; i < p; ++i) for (int j = 0; j < i; ++j) M_mat[(size_t)j * p + i] = M_mat[(size_t)i * p + j];
             for (int i = 0; i < p; ++i) {
@@ -5358,15 +6372,154 @@ template<bool paired> static void robust_variance(
             nu_out[g] = nug;
         }
     }
+#else
+    law_mt::run_workers((int64_t)(G), 16, [&](int, int, auto&& _mt_next) {
+
+        const law::ThreadNoSubnormals guard;
+        std::vector<double> w_d(D);
+        std::vector<double> I_mat((size_t)p * p), F_mat((size_t)p * p), M_mat((size_t)p * p), FM((size_t)p * p);
+
+        _mt_next([&](int64_t _mt_lo, int64_t _mt_hi) {
+            for (int64_t g = (int64_t)_mt_lo; g < (int64_t)_mt_hi; ++g) {
+
+            const law::PairColumn* col = paired ? &(*table)[at[g]] : nullptr;
+            const int rows = paired ? (int)col->size() : D;
+            if (!ok_out[g]) { nu_out[g] = max_nu; continue; }
+            std::fill(I_mat.begin(), I_mat.end(), 0.0);
+            if (reuse || cache_w) {
+                const double* wg = reuse ? &retired->pc[(size_t)g * D] : W_buf.data() + (size_t)g * D;
+                for (int a = 0; a < rows; ++a) {
+                    const int d = paired ? (*col)[a].donor : a;
+                    const double wv = wg[d];
+                    w_d[d] = wv;
+                    const double* xd = X + (size_t)d * p;
+                    for (int i = 0; i < p; ++i) {
+                        const double wxi = wv * xd[i];
+                        for (int j = 0; j <= i; ++j) I_mat[(size_t)i * p + j] += wxi * xd[j];
+                    }
+                }
+            } else {
+                const double Eg = E_vec[g];
+                const double* cg = coef + (size_t)g * p;
+                for (int a = 0; a < rows; ++a) {
+                    const int d = paired ? (*col)[a].donor : a;
+                    const double* xd = X + (size_t)d * p;
+                    double eta = LL[d];
+                    for (int j = 0; j < p; ++j) eta += xd[j] * cg[j];
+                    if constexpr (paired) eta += (*col)[a].log_mean; else if (off) eta += off[(size_t)d * G + g];
+                    const double mu0 = std::exp(std::min(eta, 40.0));
+                    const double phi = std::max(Eg + (paired ? (*col)[a].cell : pc ? pc[(size_t)d * G + g] : 0.0), 0.0);
+                    const double cval = paired ? law::even_count((*col)[a].count) : reuse ? retired->c[tile(g, d)] : C_mat[(size_t)d * G + g];
+                    double mu_u = mu0;
+                    if (phi > 1e-12) {
+                        const double iphi = 1.0 / phi;
+                        double u = (cval - mu0) / std::max(iphi + mu0, 1e-30);
+                        if (u > 10.0) u = 10.0; else if (u < -10.0) u = -10.0;
+                        for (int it = 0; it < 6; ++it) {
+                            const double cu = u > 20.0 ? 20.0 : (u < -20.0 ? -20.0 : u);
+                            const double em = mu0 * std::exp(cu);
+                            double st = (u * iphi + em - cval) / std::max(iphi + em, 1e-30);
+                            if (st > 2.0) st = 2.0; else if (st < -2.0) st = -2.0;
+                            u -= st;
+                            if (std::fabs(st) < 1e-11) break;
+                        }
+                        const double cu = u > 20.0 ? 20.0 : (u < -20.0 ? -20.0 : u);
+                        mu_u = mu0 * std::exp(cu);
+                    }
+                    double wv = mu_u / (1.0 + phi * mu_u);
+                    if (wt) wv *= wt[(size_t)d * G + g];
+                    w_d[d] = wv;
+                    for (int i = 0; i < p; ++i) {
+                        const double wxi = wv * xd[i];
+                        for (int j = 0; j <= i; ++j) I_mat[(size_t)i * p + j] += wxi * xd[j];
+                    }
+                }
+            }
+            for (int i = 0; i < p; ++i) {
+                const double diag = I_mat[(size_t)i * p + i];
+                I_mat[(size_t)i * p + i] = diag + std::max(1e-10, 1e-12 * diag);
+                for (int j = 0; j < i; ++j) I_mat[(size_t)j * p + i] = I_mat[(size_t)i * p + j];
+            }
+            if (!invert_sym_pd(p, I_mat.data(), F_mat.data())) { nu_out[g] = max_nu; continue; }
+            double tr_G = 0.0, tr_diag = 0.0;
+            std::fill(M_mat.begin(), M_mat.end(), 0.0);
+            for (int a = 0; a < rows; ++a) {
+                const int d = paired ? (*col)[a].donor : a;
+                const double* xd = X + (size_t)d * p;
+                double hd, omh, b2h;
+                if constexpr (reuse) {
+                    hd = retired->u[(size_t)d * G + g];
+                    omh = 1.0 - hd;
+                    b2h = retired->c[tile(g, d)] * phi_d[d];
+                } else {
+                    double qf = 0.0;
+                    for (int i = 0; i < p; ++i) {
+                        double fi = 0.0;
+                        const double* Fi = F_mat.data() + (size_t)i * p;
+                        for (int j = 0; j < p; ++j) fi += Fi[j] * xd[j];
+                        qf += xd[i] * fi;
+                    }
+                    hd = w_d[d] * qf;
+                    if (hd < 0.0) hd = 0.0; else if (hd > 1.0) hd = 1.0;
+                    omh = 1.0 - hd;
+                    double b2 = 0.0;
+                    for (int c = p - q; c < p; ++c) {
+                        double bc = 0.0;
+                        const double* Fc = F_mat.data() + (size_t)c * p;
+                        for (int j = 0; j < p; ++j) bc += Fc[j] * xd[j];
+                        b2 += bc * bc;
+                    }
+                    b2h = omh > 1e-4 ? (b2 / omh) * w_d[d] * phi_d[d] : 0.0;
+                }
+                tr_G += b2h * omh;
+                tr_diag += b2h * b2h * (1.0 - 2.0 * hd);
+                const double mw = b2h * w_d[d];
+                for (int i = 0; i < p; ++i) {
+                    const double mxi = mw * xd[i];
+                    for (int j = 0; j <= i; ++j) M_mat[(size_t)i * p + j] += mxi * xd[j];
+                }
+            }
+            for (int i = 0; i < p; ++i) for (int j = 0; j < i; ++j) M_mat[(size_t)j * p + i] = M_mat[(size_t)i * p + j];
+            for (int i = 0; i < p; ++i) {
+                for (int j = 0; j < p; ++j) {
+                    double s = 0.0;
+                    for (int k = 0; k < p; ++k) s += F_mat[(size_t)i * p + k] * M_mat[(size_t)k * p + j];
+                    FM[(size_t)i * p + j] = s;
+                }
+            }
+            double tr_FM2 = 0.0;
+            for (int i = 0; i < p; ++i) for (int j = 0; j < p; ++j) tr_FM2 += FM[(size_t)i * p + j] * FM[(size_t)j * p + i];
+            const double tr_G2 = std::max(tr_diag + tr_FM2, 1e-300);
+            double nug = (tr_G * tr_G) / tr_G2;
+            if (nug < 1.0) nug = 1.0; else if (nug > max_nu) nug = max_nu;
+            nu_out[g] = nug;
+        
+            }
+        });
+
+        });
+#endif
+}
+
+extern "C" ISOCLINE_API double* law_final_rows_c(void* node) {
+    auto& n = *static_cast<law::Node*>(node);
+    return (n.c.empty() || n.pc.empty() || n.u.empty()) ? nullptr : &n.u[0];
+}
+
+extern "C" ISOCLINE_API void law_final_cr2_c(void* node, const double* LL, const double* coef, const double* E,
+    const double* off, const double* wt, double* R, double* nu, uint8_t* ok, double* fwl_out) {
+    auto& n = *static_cast<law::Node*>(node);
+    robust_variance<false, true>(n.D, n.G, n.p, n.q, nullptr, LL, n.X.data(), coef, E,
+        off, &n.u[0], wt, R, nu, ok, nullptr, nullptr, &n, fwl_out);
 }
 
 extern "C" ISOCLINE_API void law_cr2_c(
     int D, int64_t G, int p, int q,
     const double* C_mat, const double* LL, const double* X, const double* coef, const double* E_vec,
     const double* off, const double* pc, const double* wt,
-    double* R_out, double* nu_out, uint8_t* ok_out
+    double* R_out, double* nu_out, uint8_t* ok_out, double* fwl_out
 ) {
-    robust_variance<false>(D, G, p, q, C_mat, LL, X, coef, E_vec, off, pc, wt, R_out, nu_out, ok_out, nullptr, nullptr);
+    robust_variance<false>(D, G, p, q, C_mat, LL, X, coef, E_vec, off, pc, wt, R_out, nu_out, ok_out, nullptr, nullptr, nullptr, fwl_out);
 }
 
 extern "C" ISOCLINE_API void law_pair_cr2_c(int D, int64_t G, int p, int q, const void* table, const int64_t* at,
@@ -5491,8 +6644,8 @@ int gather(I n, I G, I K, I D, I chunk, const I* p, const Col* col, const Value*
     }
     #pragma omp parallel for schedule(dynamic, 1)
     for (I k = 0; k < K*D; ++k) {
-        U* dest = C + k*G;
-        std::fill_n(dest, G, U(0));
+        U* dest = C ? C + k*G : nullptr;
+        if (dest) std::fill_n(dest, G, U(0));
         double l = 0.0, a = 0.0, b = 0.0, Lk = 0.0, Ak = 0.0, Bk = 0.0;
         I tile = -1;
         for (I t = index[k]; t < index[k+1]; ++t) {
@@ -5503,7 +6656,7 @@ int gather(I n, I G, I K, I D, I chunk, const I* p, const Col* col, const Value*
             }
             const double e = ell[row];
             l += e; a += e * e; b += e * e * e;
-            for (I s = p[row]; s < p[row+1]; ++s) dest[col[s]] += (U)data[s];
+            if (dest) for (I s = p[row]; s < p[row+1]; ++s) dest[col[s]] += (U)data[s];
         }
         L[k] = Lk + l; S2[k] = Ak + a; S3[k] = Bk + b;
         count[k] = index[k+1] - index[k];
@@ -5567,3 +6720,573 @@ extern "C" ISOCLINE_API int law_cells_moment_c(int64_t D, int64_t G, const int64
         cell_index::moment(D, G, p, j, y, index, rows, ell, y2, yl);return 0;
     });
 }
+
+
+
+// Exact streaming state counts & mathematically certified donor-profile comparisons
+// (zero approximations, strict OpenMP 2.0 + std::thread law_mt dual parity, MSVC-safe).
+struct CellSlabs {
+    const double* mass;
+    std::function<void(int, uint32_t*)> load;
+};
+
+namespace held {
+using I = int64_t;
+static constexpr int kBox = (std::numeric_limits<double>::max_exponent - 1) / 6;
+static inline bool inside_box(double x) {
+    return x >= std::ldexp(1.0, -kBox) && x <= std::ldexp(1.0, kBox);
+}
+
+template <class Fn>
+static void each(I n, bool dynamic_sched, Fn&& fn) {
+    if (n <= 0) return;
+#ifdef _OPENMP
+    if (dynamic_sched) {
+        #pragma omp parallel for schedule(dynamic, 1)
+        for (I i = 0; i < n; ++i) fn(i);
+    } else {
+        #pragma omp parallel for schedule(static)
+        for (I i = 0; i < n; ++i) fn(i);
+    }
+#else
+    const I grain = dynamic_sched ? 1 : std::max<I>(1, n / std::max(law_mt::workers(), 1));
+    law_mt::run_chunks(n, grain, [&](I b0, I b1) {
+        for (I i = b0; i < b1; ++i) fn(i);
+    });
+#endif
+}
+
+struct Input {
+    int K, D;
+    I width, G;
+    const I* gene;
+    const double* whole;
+    const double* size;
+    const double* prior;
+    const CellSlabs* cells;
+    double on(int d, int k) const { return cells->mass[I(k)*D+d]; }
+    const double* global(int k) const { return whole+I(k)*width; }
+    double inverse(int d, int k) const { return 1.0/(size[k]-on(d,k)+double(G)); }
+};
+struct Counts {
+    std::vector<uint32_t> rows;
+    std::vector<double> shift, scratch;
+    explicit Counts(const Input& t) : rows(size_t(t.K)*t.width), shift(t.G), scratch(t.G) {}
+    const uint32_t* row(const Input& t,int k) const { return rows.data()+I(k)*t.width; }
+    bool load(const Input& t, int d) {
+        double sum=0.0;
+        for (int k=0;k<t.K;++k) sum+=t.on(d,k);
+        if (sum<=0.0) return false;
+        t.cells->load(d, rows.data());
+        const double scale=1.0/(sum+double(t.G));
+        std::fill(shift.begin(),shift.end(),0.0);
+        std::fill(scratch.begin(),scratch.end(),0.0);
+        for (int k=0;k<t.K;++k) if (t.on(d,k)>0.) {
+            const double w=t.on(d,k)/sum, v=t.inverse(d,k);
+            const auto* c=row(t,k); const double* x=t.global(k);
+            for (I g=0;g<t.G;++g) {
+                const double n=double(c[t.gene[g]]);
+                shift[g]+=n;
+                scratch[g]+=w*(x[g]-n+t.prior[g])*v;
+            }
+        }
+        for (I g=0;g<t.G;++g) shift[g]=(shift[g]+t.prior[g])*scale/std::max(scratch[g],1e-300);
+        return true;
+    }
+    double weights(const Input& t, int d, int k) {
+        const auto* c=row(t,k); const double* x=t.global(k);
+        const double v=t.inverse(d,k);
+        double sum=0.0;
+        for (I g=0;g<t.G;++g) {
+            const double y=(x[g]-double(c[t.gene[g]])+t.prior[g])*v*shift[g];
+            scratch[g]=y; sum+=y;
+        }
+        return sum;
+    }
+};
+
+struct Dictionary {
+    I span;
+    std::vector<double> table, top, other;
+    std::vector<int> leader;
+    explicit Dictionary(const Input& t) : span((I(t.K)+law::W-1)/law::W*law::W),
+        table(size_t(t.G)*span), top(t.G), other(t.G), leader(t.G) {
+        each(t.G, false, [&](I g) {
+            double best=-std::numeric_limits<double>::infinity(), next=best;
+            int j=0;
+            for (int k=0;k<t.K;++k) {
+                const double x=std::log((t.global(k)[g]+t.prior[g])/(t.size[k]+double(t.G)));
+                table[g*span+k]=x;
+                if (x>best) { next=best; best=x; j=k; }
+                else if (x>next) next=x;
+            }
+            leader[g]=j; top[g]=best; other[g]=next;
+        });
+    }
+};
+LAW_SIMD static void products(const Input& t, const Dictionary& L, const uint32_t* row, double* out) {
+    using namespace law;
+    std::fill_n(out,L.span,0.0);
+    for (I g=0;g<t.G;++g) if (row[t.gene[g]]) {
+        const V n=all(double(row[t.gene[g]]));
+        const double* w=L.table.data()+g*L.span;
+        for (I j=0;j<L.span;j+=W) put(out+j,get(out+j)+n*get(w+j));
+    }
+}
+
+struct Bin { double number=0., mass=0., second=0., read=0., overlap=0.; };
+struct Partition {
+    static constexpr int width=2*std::numeric_limits<double>::max_exponent;
+    Bin pool[width]; int used[width], count=0;
+    void add(double p, double c) {
+        uint64_t bits; std::memcpy(&bits,&p,sizeof(bits));
+        const int key=int((bits>>52)&(width-1));
+        Bin& b=pool[key];
+        if (b.number==0.) used[count++]=key;
+        b.number+=1.; b.mass+=p; b.second+=p*p;
+        b.read+=c; b.overlap+=p*c;
+    }
+    void move(std::vector<Bin>& bins) {
+        bins.resize(count);
+        for (int i=0;i<count;++i) { Bin& b=pool[used[i]]; bins[i]=b; b=Bin{}; }
+        count=0;
+    }
+};
+struct Summary {
+    std::vector<Bin> bins;
+    double sum=0., off=0., own=0., coarse=0., adjust=0.;
+    double floor(double t, double f) const {
+        const double x=f*t/sum;
+        double score=t*std::log(t/sum)+own;
+        for (auto b : bins) {
+            score-=b.number*std::log1p(x*(b.mass/b.number))/f;
+            if (b.read>0.) score-=b.read*std::log1p(x*(b.overlap/b.read));
+        }
+        return score;
+    }
+    double penalty(double t, double f) const {
+        const double x=f*t/sum;
+        double loss=0.;
+        for (auto b : bins) {
+            const double y=x*(b.second/b.mass);
+            loss+=b.mass*(std::log1p(y)/y);
+        }
+        return loss/sum;
+    }
+};
+static double ceiling(double t, double f, double dot, double off, double penalty) {
+    const double x=std::log(t)+dot/t+off;
+    return t*(x-std::log1p(f*std::exp(x))-penalty);
+}
+static double error(I G) {
+    constexpr double L=std::numeric_limits<double>::max_exponent;
+    const double v=(double(G)+64.)*std::numeric_limits<double>::epsilon();
+    return v<1. ? 64.*L*v/(1.-v) : std::numeric_limits<double>::infinity();
+}
+
+static double records(const Input& t, const Dictionary& L, Summary* all, unsigned char* safe) {
+    std::vector<double> over(t.D, 0.0), square(t.D, 0.0);
+    std::atomic<bool> failed{false};
+    each(t.D, true, [&](I d_i) {
+      try {
+        const int d = static_cast<int>(d_i);
+        const law::ThreadNoSubnormals guard;
+        Counts a(t); Partition H;
+        std::vector<double> ls(t.G);
+        if (!a.load(t,d)) return;
+        bool valid=true;
+        for (I g=0;g<t.G;++g) ls[g]=std::log(a.shift[g]);
+        double y=0., z=0.;
+        for (int k=0;k<t.K;++k) {
+            const double on=t.on(d,k);
+            if (on<=0.) continue;
+            Summary& b=all[I(d)*t.K+k];
+            const auto* v=a.row(t,k);
+            b.sum=a.weights(t,d,k);
+            b.off=std::log((t.size[k]+double(t.G))*t.inverse(d,k)/b.sum);
+            const double scale=on/std::max(b.sum,1e-300);
+            double low=std::numeric_limits<double>::infinity(),high=0.;
+            for (I g=0;g<t.G;++g) {
+                const double c=double(v[t.gene[g]]), w=a.scratch[g], m=w*scale;
+                y+=(c-m)*(c-m)-m;
+                z+=m*m;
+                H.add(w,c);
+                low=std::min(low,w); high=std::max(high,w);
+                if (c>0.) {
+                    b.own+=c*std::log(w);
+                    b.adjust+=c*ls[g];
+                    b.coarse+=c*(k==L.leader[g]? L.other[g]:L.top[g]);
+                }
+            }
+            H.move(b.bins);
+            valid=valid && inside_box(low) && inside_box(high)
+                && inside_box(b.sum) && inside_box(low/b.sum)
+                && std::isfinite(b.off+b.own+b.adjust+b.coarse);
+        }
+        over[d]=y; square[d]=z; safe[d]=valid;
+      } catch (...) { failed.store(true); }
+    });
+    if (failed.load()) throw std::bad_alloc();
+    double y=0., z=0.;
+    for (int d=0;d<t.D;++d) { y+=over[d]; z+=square[d]; }
+    return std::max(y/std::max(z,1e-300),1e-9);
+}
+
+static void decide(const Input& t, I* to, double* trace, double* work) {
+    const Dictionary L(t);
+    std::vector<Summary> records_(size_t(t.D)*t.K);
+    std::vector<unsigned char> safe(t.D, 0);
+    const double f=records(t,L,records_.data(),safe.data());
+    const double eps=error(t.G);
+    const double inf=std::numeric_limits<double>::infinity();
+    std::atomic<bool> failed{false};
+    I possible=0, removed=0, rows=0, refine=0;
+    std::mutex merge;
+    each(t.D, true, [&](I d_i) {
+      try {
+        const int d = static_cast<int>(d_i);
+        const law::ThreadNoSubnormals guard;
+        std::unique_ptr<Counts> c;
+        std::vector<double> dots(L.span), n(t.G), best(t.K);
+        std::vector<std::vector<int>> test(t.K);
+        std::vector<int> active;
+        I n_all=0, discarded=0, n_rows=0, n_refine=0;
+        Summary* row=records_.data()+I(d)*t.K;
+        I* dest=to+I(d)*t.K;
+        const auto mass=[&](int k) { return t.on(d,k); };
+        double maximum=0., off=-inf, loss=inf;
+        for (int k=0;k<t.K;++k) {
+            dest[k]=k;
+            if (mass(k)<=0.) continue;
+            active.push_back(k); test[k].clear();
+            maximum=std::max(maximum,mass(k)); off=std::max(off,row[k].off);
+        }
+        n_rows+=I(active.size()); n_all+=I(active.size())*(I(active.size())-1);
+        if (!active.empty()) {
+            bool valid=safe[d] && inside_box(f) && std::isfinite(eps);
+            if (valid) for (int k:active) {
+                const double z=row[k].penalty(maximum,f);
+                valid=valid && std::isfinite(z); loss=std::min(loss,z);
+            }
+            bool loaded=false;
+            auto score=[&](int k, int j) {
+                const auto* u=c->row(t,k);
+                const double scale=1.0/std::max(c->weights(t,d,j),1e-300);
+                for (I g=0;g<t.G;++g) {
+                    c->scratch[g]=1.0/std::max(c->scratch[g]*scale,1e-300);
+                    n[g]=double(u[t.gene[g]]);
+                }
+                return law::fits_profile(t.G,n.data(),c->scratch.data(),0.,mass(k),f);
+            };
+            for (int k:active) {
+                const double m=mass(k), round=m*eps;
+                const auto& r=row[k];
+                const double lo=valid?r.floor(m,f)-round:-inf;
+                const double hi=valid?ceiling(m,f,r.adjust+r.coarse,off,loss)+round:inf;
+                const bool clear=valid && std::isfinite(hi) && std::isfinite(lo) && hi<lo;
+                double* tr=trace ? trace+(I(d)*t.K+k)*t.K:nullptr;
+                if (tr) tr[k]=lo;
+                if (clear || active.size()==1) {
+                    discarded+=I(active.size())-1;
+                    if (tr) for (int j:active) if (j!=k) tr[j]=hi;
+                    continue;
+                }
+                ++n_refine;
+                if (!c) c=std::make_unique<Counts>(t);
+                if (!loaded) { c->load(t,d); loaded=true; }
+                if (valid) products(t,L,c->row(t,k),dots.data());
+                bool exact=false;
+                for (int j:active) if (j!=k) {
+                    const double bound=valid?ceiling(m,f,r.adjust+dots[j],row[j].off,row[j].penalty(m,f))+round:inf;
+                    if (tr) tr[j]=bound;
+                    if (valid && std::isfinite(bound) && std::isfinite(lo) && bound<lo) { ++discarded; continue; }
+                    if (!exact) { best[k]=score(k,k); exact=true; }
+                    if (valid && std::isfinite(bound) && bound<best[k]) ++discarded;
+                    else test[j].push_back(k);
+                }
+            }
+            if (loaded) {
+                for (int j:active) if (!test[j].empty()) {
+                    const double scale=1.0/std::max(c->weights(t,d,j),1e-300);
+                    for (I g=0;g<t.G;++g) c->scratch[g]=1.0/std::max(c->scratch[g]*scale,1e-300);
+                    for (int k:test[j]) {
+                        const auto* u=c->row(t,k);
+                        for (I g=0;g<t.G;++g) n[g]=double(u[t.gene[g]]);
+                        const double v=law::fits_profile(t.G,n.data(),c->scratch.data(),0.,mass(k),f);
+                        if (std::isnan(v)) { dest[k]=k; best[k]=v; }
+                        else if (v>best[k]) { best[k]=v; dest[k]=j; }
+                    }
+                }
+            }
+        }
+        std::lock_guard<std::mutex> lock(merge);
+        possible+=n_all; removed+=discarded; rows+=n_rows; refine+=n_refine;
+      } catch (...) { failed.store(true); }
+    });
+    if (failed.load()) throw std::bad_alloc();
+    if (work) { work[0]=double(possible); work[1]=double(removed); work[2]=double(rows); work[3]=f; work[4]=double(refine); }
+}
+} // namespace held
+
+namespace cell_index {
+template<class Value, class Col, class Dest>
+void reduce(I first, I stop, const I* p, const Col* col, const Value* y, const I* rows, Dest* dest) {
+    for (I t = first; t < stop; ++t) {
+        const I i = rows[t];
+        for (I e = p[i]; e < p[i+1]; ++e) dest[col[e]] += static_cast<U>(y[e]);
+    }
+}
+} // namespace cell_index
+
+extern "C" ISOCLINE_API int law_cells_plane_c(int64_t D, int64_t G, const int64_t* p, const void* col, int ic,
+        const void* data, int vc, const int64_t* index, const int64_t* rows, uint32_t* dest) {
+    return cell_index::with_arrays(data, vc, col, ic, [&](auto y, auto j) {
+        held::each(D, true, [&](int64_t d) {
+            auto* c = dest + d * G;
+            std::fill_n(c, G, uint32_t(0));
+            cell_index::reduce(index[d], index[d+1], p, j, y, rows, c);
+        });
+        return 0;
+    });
+}
+
+extern "C" ISOCLINE_API int law_cells_destinations_c(int K, int D, int64_t width, const int64_t* p, const void* col, int ic,
+        const void* data, int vc, const int64_t* index, const int64_t* rows, const double* mass,
+        const uint8_t* here, int64_t* to, double* trace, double* work) {
+    try {
+        return cell_index::with_arrays(data, vc, col, ic, [&](auto y, auto j) {
+            std::vector<double> whole(static_cast<size_t>(K) * width, 0.0);
+            held::each(K, true, [&](int64_t k) {
+                cell_index::reduce(index[k*D], index[(k+1)*D], p, j, y, rows, whole.data()+k*width);
+            });
+            std::vector<int64_t> gene;
+            std::vector<double> common;
+            double total = 0.0;
+            for (int64_t g = 0; g < width; ++g) {
+                double t = 0.0;
+                for (int k = 0; k < K; ++k) t += whole[k*width+g];
+                if (t > 0.0) { gene.push_back(g); common.push_back(t); total += t; }
+            }
+            const int64_t G=static_cast<int64_t>(gene.size());
+            if (G<=0 || K<=1) {
+                for (int d=0;d<D;++d) for (int k=0;k<K;++k) to[int64_t(d)*K+k]=k;
+                if (work) {
+                    std::fill_n(work,5,0.0);
+                    for (int64_t i=0;i<int64_t(K)*D;++i) work[2]+=here[i];
+                }
+                return 0;
+            }
+            for (double& v : common) v=double(G)*(v/total);
+            std::vector<double> size(K);
+            held::each(K, false, [&](int64_t k) {
+                double* row=whole.data()+k*width;
+                double sum=0.0;
+                for (int64_t g=0;g<G;++g) { row[g]=row[gene[g]]; sum+=row[g]; }
+                size[k]=sum;
+            });
+            const CellSlabs slabs{mass, [&](int d, uint32_t* dest) {
+                for (int64_t k = 0; k < K; ++k) {
+                    const int64_t b = k*D+d;
+                    auto* c = dest+k*width;
+                    std::fill_n(c, width, uint32_t(0));
+                    cell_index::reduce(index[b], index[b+1], p, j, y, rows, c);
+                }
+            }};
+            held::decide({K,D,width,G,gene.data(),whole.data(),size.data(),common.data(),&slabs},to,trace,work);
+            return 0;
+        });
+    } catch (const std::bad_alloc&) {
+        return -2;
+    } catch (...) {
+        return -3;
+    }
+}
+
+extern "C" ISOCLINE_API void law_contrast_order_c(int64_t G, int64_t window, int64_t levels, const double* sorted, const double* x, double* out) {
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(static)
+    for (int64_t j = 0; j < levels; ++j) {
+#else
+    law_mt::run_chunks(levels, 1, [&](int64_t _lo, int64_t _hi) {
+    for (int64_t j = _lo; j < _hi; ++j) {
+#endif
+        const double a = x[j];
+        auto term = [&](int64_t i) { return a * sorted[a < 0.0 ? G - 1 - i : i]; };
+        int64_t best = 0;
+        double width = std::numeric_limits<double>::infinity();
+        for (int64_t i = 0; i <= G - window; ++i) {
+            const double candidate = term(i + window - 1) - term(i);
+            if (candidate < width) { best = i; width = candidate; }
+        }
+        const int64_t mid = best + window / 2;
+        out[j] = 0.0 + (window % 2 ? term(mid) : (term(mid - 1) + term(mid)) / 2.0);
+    }
+#ifndef _OPENMP
+    });
+#endif
+}
+
+// =========================================================================
+namespace {
+template <typename IxT, typename ValT>
+static inline void group_triples_typed_impl(
+    int64_t n_rows, int64_t n_groups, int64_t n_genes,
+    const int64_t *key, const int64_t *ptr, const IxT *cols, const ValT *vals,
+    const double *depth, double *C, double *Q, double *T
+) {
+    if (n_rows <= 0 || n_groups <= 0 || n_genes <= 0) return;
+    std::vector<int64_t> counts((size_t)n_groups, 0);
+    int64_t total_valid = 0;
+    for (int64_t r = 0; r < n_rows; ++r) {
+        const int64_t g_id = key[r];
+        if (g_id >= 0 && g_id < n_groups) { ++counts[(size_t)g_id]; ++total_valid; }
+    }
+    if (total_valid == 0) return;
+    std::vector<int64_t> off((size_t)n_groups + 1, 0);
+    for (int64_t g = 0; g < n_groups; ++g) off[(size_t)g + 1] = off[(size_t)g] + counts[(size_t)g];
+    std::vector<int64_t> pos(off.begin(), off.begin() + (size_t)n_groups);
+    std::vector<int64_t> rows_by_grp((size_t)total_valid);
+    for (int64_t r = 0; r < n_rows; ++r) {
+        const int64_t g_id = key[r];
+        if (g_id >= 0 && g_id < n_groups) rows_by_grp[(size_t)pos[(size_t)g_id]++] = r;
+    }
+    auto do_grp = [&](int64_t g_id) {
+        const int64_t r0 = off[(size_t)g_id], r1 = off[(size_t)g_id + 1];
+        if (r0 == r1) return;
+        const size_t base = (size_t)g_id * (size_t)n_genes;
+        double *cg = C + base, *qg = Q + base, *tg = T + base;
+        for (int64_t idx = r0; idx < r1; ++idx) {
+            const int64_t r = rows_by_grp[(size_t)idx];
+            const double ell = depth[r];
+            const int64_t a = ptr[r], b = ptr[r + 1];
+            for (int64_t p = a; p < b; ++p) {
+                const int64_t j = (int64_t)cols[p];
+                const double x = (double)vals[p];
+                cg[j] += x;
+                qg[j] += x * x;
+                tg[j] += x * ell;
+            }
+        }
+    };
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(dynamic, 1)
+    for (int64_t g_id = 0; g_id < n_groups; ++g_id) do_grp(g_id);
+#else
+    law_mt::run_chunks(n_groups, 1, [&](int64_t lo, int64_t hi) { for (int64_t g_id = lo; g_id < hi; ++g_id) do_grp(g_id); });
+#endif
+}
+
+template <typename IxT, typename ValT>
+static inline void pages_pgf_typed_impl(
+    int64_t nr, int64_t G, int D, int target_k,
+    const int32_t* donor_sl, const int32_t* state_sl, const double* ell_sl,
+    const int64_t* ptr, const IxT* ix, const ValT* vals,
+    const double* inv_mean_d, const double* t_d, const double* u_d,
+    const double* C_k, const double* y2_k,
+    double* d_out, double* b_out, double* a_out, double* sub_m0_out, uint8_t* has_unit_out
+) {
+    if (nr <= 0 || D <= 0) return;
+    std::vector<int64_t> counts((size_t)D + 1, 0);
+    for (int64_t r = 0; r < nr; ++r) {
+        if (state_sl[r] == target_k && ell_sl[r] > 0.0) {
+            const int d = donor_sl[r];
+            if (d >= 0 && d < D && inv_mean_d[d] > 0.0) ++counts[(size_t)d + 1];
+        }
+    }
+    for (int d = 0; d < D; ++d) counts[(size_t)d + 1] += counts[(size_t)d];
+    const int64_t total_keep = counts[(size_t)D];
+    if (total_keep == 0) return;
+    std::vector<int64_t> cur = counts;
+    std::vector<int32_t> bucket_rows((size_t)total_keep);
+    for (int64_t r = 0; r < nr; ++r) {
+        if (state_sl[r] == target_k && ell_sl[r] > 0.0) {
+            const int d = donor_sl[r];
+            if (d >= 0 && d < D && inv_mean_d[d] > 0.0) bucket_rows[(size_t)cur[(size_t)d]++] = (int32_t)r;
+        }
+    }
+    auto do_donor = [&](int d) {
+        const int64_t lo = counts[(size_t)d], hi = counts[(size_t)d + 1];
+        if (hi <= lo) return;
+        const double inv_m = inv_mean_d[d], td = t_d[d], ud = u_d[d];
+        const double* s_row = C_k + (size_t)d * G;
+        const double* z_row = y2_k + (size_t)d * G;
+        double* dg = d_out + (size_t)d * G;
+        double* bg = b_out + (size_t)d * G;
+        double* ag = a_out + (size_t)d * G;
+        double* sm = sub_m0_out + (size_t)d * G;
+        uint8_t uflag = has_unit_out[d];
+        for (int64_t i = lo; i < hi; ++i) {
+            const int32_t row = bucket_rows[(size_t)i];
+            const double rv = ell_sl[row] * inv_m;
+            const double R = td - rv, U = ud - rv * rv, P = R * R - U;
+            const double rRU = rv * R * U;
+            const int64_t p0 = ptr[row], p1 = ptr[row + 1];
+            for (int64_t p = p0; p < p1; ++p) {
+                const double y = (double)vals[p];
+                if (y <= 0.0) continue;
+                if (y < 2.0) uflag = 1;
+                const int64_t col = (int64_t)ix[p];
+                sm[col] += rRU;
+                const double S = s_row[col] - y;
+                const double T = z_row[col] - y * y;
+                const double SS_T = S * S - T;
+                const double A = S * P * U;
+                const double B = SS_T * R * U;
+                const double Dv = ((T - S) * P - SS_T * U) * R;
+                const double H = S * P * R;
+                const double inv1 = 1.0 / (1.0 + y);
+                const double d2 = 2.0 * inv1 / (2.0 + y);
+                dg[col] += rv * inv1 * B - A - rv * inv1 * Dv;
+                bg[col] += 2.0 * inv1 * (rv * H - A) - rv * d2 * Dv;
+                ag[col] += d2 * (2.0 * rv * H - A);
+            }
+        }
+        has_unit_out[d] = uflag;
+    };
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(dynamic, 1)
+    for (int d = 0; d < D; ++d) do_donor(d);
+#else
+    law_mt::run_chunks(D, 1, [&](int64_t lo, int64_t hi) { for (int64_t d = lo; d < hi; ++d) do_donor((int)d); });
+#endif
+}
+}  // namespace
+
+extern "C" ISOCLINE_API int iso_group_triples_add_typed(
+    int64_t n_rows, int64_t n_groups, int64_t n_genes,
+    const int64_t *key, const int64_t *ptr,
+    const void *cols, int idx_code, const void *vals, int val_code,
+    const double *depth, double *C, double *Q, double *T
+) {
+#define DISPATCH_TRIPLE(IXT) \
+    if (val_code == 1)       { group_triples_typed_impl(n_rows, n_groups, n_genes, key, ptr, static_cast<const IXT*>(cols), static_cast<const uint8_t*>(vals), depth, C, Q, T); return 0; } \
+    else if (val_code == 2)  { group_triples_typed_impl(n_rows, n_groups, n_genes, key, ptr, static_cast<const IXT*>(cols), static_cast<const uint16_t*>(vals), depth, C, Q, T); return 0; } \
+    else if (val_code == 4)  { group_triples_typed_impl(n_rows, n_groups, n_genes, key, ptr, static_cast<const IXT*>(cols), static_cast<const int32_t*>(vals), depth, C, Q, T); return 0; } \
+    else if (val_code == -4) { group_triples_typed_impl(n_rows, n_groups, n_genes, key, ptr, static_cast<const IXT*>(cols), static_cast<const float*>(vals), depth, C, Q, T); return 0; } \
+    else if (val_code == -8) { group_triples_typed_impl(n_rows, n_groups, n_genes, key, ptr, static_cast<const IXT*>(cols), static_cast<const double*>(vals), depth, C, Q, T); return 0; }
+    if (idx_code == 2) { DISPATCH_TRIPLE(uint16_t); }
+    else if (idx_code == 4) { DISPATCH_TRIPLE(int32_t); }
+#undef DISPATCH_TRIPLE
+    return -1;
+}
+
+extern "C" ISOCLINE_API int iso_pages_pgf_integral_typed_c(
+    int64_t nr, int64_t G, int D, int target_k,
+    const int32_t* donor_sl, const int32_t* state_sl, const double* ell_sl,
+    const int64_t* ptr, const void* ix, int idx_code, const void* vals, int val_code,
+    const double* inv_mean_d, const double* t_d, const double* u_d,
+    const double* C_k, const double* y2_k,
+    double* d_out, double* b_out, double* a_out, double* sub_m0_out, uint8_t* has_unit_out
+) {
+#define DISPATCH_PGF(IXT) \
+    if (val_code == 1)       { pages_pgf_typed_impl(nr, G, D, target_k, donor_sl, state_sl, ell_sl, ptr, static_cast<const IXT*>(ix), static_cast<const uint8_t*>(vals), inv_mean_d, t_d, u_d, C_k, y2_k, d_out, b_out, a_out, sub_m0_out, has_unit_out); return 0; } \
+    else if (val_code == 2)  { pages_pgf_typed_impl(nr, G, D, target_k, donor_sl, state_sl, ell_sl, ptr, static_cast<const IXT*>(ix), static_cast<const uint16_t*>(vals), inv_mean_d, t_d, u_d, C_k, y2_k, d_out, b_out, a_out, sub_m0_out, has_unit_out); return 0; } \
+    else if (val_code == 4)  { pages_pgf_typed_impl(nr, G, D, target_k, donor_sl, state_sl, ell_sl, ptr, static_cast<const IXT*>(ix), static_cast<const int32_t*>(vals), inv_mean_d, t_d, u_d, C_k, y2_k, d_out, b_out, a_out, sub_m0_out, has_unit_out); return 0; } \
+    else if (val_code == -4) { pages_pgf_typed_impl(nr, G, D, target_k, donor_sl, state_sl, ell_sl, ptr, static_cast<const IXT*>(ix), static_cast<const float*>(vals), inv_mean_d, t_d, u_d, C_k, y2_k, d_out, b_out, a_out, sub_m0_out, has_unit_out); return 0; } \
+    else if (val_code == -8) { pages_pgf_typed_impl(nr, G, D, target_k, donor_sl, state_sl, ell_sl, ptr, static_cast<const IXT*>(ix), static_cast<const double*>(vals), inv_mean_d, t_d, u_d, C_k, y2_k, d_out, b_out, a_out, sub_m0_out, has_unit_out); return 0; }
+    if (idx_code == 2) { DISPATCH_PGF(uint16_t); }
+    else if (idx_code == 4) { DISPATCH_PGF(int32_t); }
+#undef DISPATCH_PGF
+    return -1;
+}
+

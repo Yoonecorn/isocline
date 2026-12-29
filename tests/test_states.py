@@ -34,6 +34,20 @@ def _kinds(n=2500, G=900, D=7, K=4, seed=1):
     return sp.csr_matrix(Y.astype(np.float32)), donor, kind
 
 
+def test_zero_held_out_information_has_exactly_unit_odds():
+    # All held cells lie on the same side. The strict split rule must not turn a rounding error into another state.
+    for donors in (8, 9, 10, 11, 24, 25, 40):
+        donor = np.arange(donors, dtype=np.int32)
+        x = np.full((donors, 3), 2.0)
+        reach = np.zeros((*x.shape, 2))
+        gaps = np.array([[1.5, 0.0, 1.0], [1.0, 0.0, 1.0], [2.0, 0.0, 1.0]])
+        for lib in (None, sg._lib("auto")):
+            held = sg._judge(x, reach, donor, donors, gaps, lib)
+            np.testing.assert_array_equal(held, 0.0)
+            assert sg._log_mean(held, gaps[:, 0]) == 0.0
+            assert sg._log_mean(held[:1], count=2) == -np.log(2.0)
+
+
 def test_kinds_are_found_whatever_the_order_of_cells_and_genes():
     Y, donor, kind = _kinds()
     total = np.asarray(Y.sum(axis=1)).ravel()
@@ -181,3 +195,41 @@ def test_strays_go_where_their_molecules_belong():
     fresh = math_core.compute_strata_sufficient_stats(Y, donor, kind, 2, D)
     for name in ("C", "L", "S2", "S3", "S4", "count", "full"):
         np.testing.assert_allclose(st[name], fresh[name], rtol=1e-12, atol=1e-6)
+
+
+def test_profile_envelopes_keep_real_relocations_and_all_molecules():
+    """A misplaced donor group is merged once; no likelihood winner or moment changes."""
+    from isocline import math_core as mc
+    lib = sg._lib("auto")
+    if lib is None:
+        pytest.skip("native backend unavailable")
+    K, D, G = 6, 12, 31
+    donor = np.repeat(np.arange(D), K * 2)
+    state = np.tile(np.repeat(np.arange(K), 2), D)
+    identity = state.copy()
+    identity[(donor == 0) & (state == 0)] = 1
+    identity[(donor == 1) & (state == 4)] = 3
+    values = np.zeros((len(donor), G), dtype=np.float64)
+    values[np.arange(len(state)), 3 * identity] = 100
+    values[:, -1] = 3
+    Y = sp.csr_matrix(values)
+    dense = mc.compute_strata_sufficient_stats(Y, donor, state.copy(), K, D, "cpp", 13)
+    projected = mc.OrderedCells(Y, donor, state, K, D, lib).collect(Y, 13, "cpp", lib)
+    C = projected["C"]
+    held = C[0]
+    F = sg._fits(dense["C"], dense["L"] > 0, lib)
+    bounds = np.empty_like(F)
+    to = C.destinations(dense["L"], bounds)
+    own = np.eye(K, dtype=bool)[None]
+    assert np.all(np.where(own, bounds <= F, bounds >= F))
+    winner = np.where(F.max(axis=2) > np.diagonal(F, axis1=1, axis2=2), F.argmax(axis=2), np.arange(K))
+    np.testing.assert_array_equal(to, winner)
+    sg.strays(projected, state, donor)
+    np.testing.assert_array_equal(state, identity)
+    np.testing.assert_array_equal(held, dense["C"][0])
+    fresh = mc.compute_strata_sufficient_stats(Y, donor, identity, K, D, "cpp", 13)
+    for k in range(K):
+        np.testing.assert_array_equal(C[k], fresh["C"][k])
+        np.testing.assert_array_equal(projected["squares"](k), fresh["squares"](k))
+    for key in ("L", "S2", "S3", "S4", "count", "full"):
+        np.testing.assert_array_equal(projected[key], fresh[key])
