@@ -158,6 +158,11 @@ def _configure_c_abi(lib):
         lib.umi_rows_c.restype = None
     if hasattr(lib, "pql_workers_c"):
         lib.pql_workers_c.argtypes, lib.pql_workers_c.restype = [], ctypes.c_int
+        lib.law_has_openmp_c.argtypes = []
+        lib.law_has_openmp_c.restype = ctypes.c_int
+    if hasattr(lib, "law_smyth_poe_c"):
+        lib.law_smyth_poe_c.argtypes = [ctypes.c_int64, ctypes.c_int, ctypes.c_int] + [ctypes.POINTER(ctypes.c_double)] * 5 + [ctypes.POINTER(ctypes.c_int64)] + [ctypes.POINTER(ctypes.c_double)] * 3 + [ctypes.c_double] + [ctypes.POINTER(ctypes.c_double)] * 6
+        lib.law_smyth_poe_c.restype = None
     if hasattr(lib, "law_set_threads_c"):
         lib.law_set_threads_c.argtypes, lib.law_set_threads_c.restype = [ctypes.c_int], ctypes.c_int
     if hasattr(lib, "law_open_c"):

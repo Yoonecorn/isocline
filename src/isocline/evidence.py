@@ -777,7 +777,20 @@ def _expected(A, x, rho):
     return (w * x).sum(axis=1) / w.sum(axis=1)
 
 
-def _shapes(A, x, like, lib, tol=1e-6):
+
+def _inv_trigamma_scalar(target_var):
+    lh = math.log(1.0 / math.sqrt(target_var) + 1.0 / target_var)
+    for _ in range(15):
+        hv = math.exp(lh)
+        lh -= (float(special.polygamma(1, hv)) - target_var) / (hv * float(special.polygamma(2, hv)))
+    return float(math.exp(lh))
+
+
+_H_MIN_BELL = _inv_trigamma_scalar(float((LOG_VAR[-1] - LOG_VAR[0]) ** 2))
+_H_MAX_BELL = _inv_trigamma_scalar(float((0.25 * WIDTH) ** 2))
+
+
+def _shapes_npmle(A, x, like, lib, tol=1e-6):
     """Distribution of the log donor variance of every gene, as shares of bells (LOG_VAR, WIDTH), learned from genes near it in the property `like` (None: from all
     alike): from what donors of one arm differ by (A, log likelihood of every gene at its points x, all coefficients integrated out), so genes that change do not
     look variable. How near: windows count by how well they predict every bin of genes from the genes around it, its own left out. Returns the learned density at
@@ -843,6 +856,139 @@ def _shapes(A, x, like, lib, tol=1e-6):
     use = np.flatnonzero(weight >= 1e-3)
     rho[order] = np.einsum("gj,gjk->gk", (sum(weight[v] * learn(v, True, points[v], 1, 2e-7)[0] for v in use) / weight[use].sum())[b], H)
     return rho, int(np.argmax(score)), _expected(*given, rho)
+
+
+def _shapes(A, x, like, lib, tol=1e-6):
+    rho_np, window, mean_np = _shapes_npmle(A, x, like, lib, tol=tol)
+    G_s, K_x = A.shape
+    if like is None or G_s < 2 or K_x < 2:
+        return rho_np, window, mean_np
+
+    A_ev, x_ev, like_ev = _even(A), _even(x), _even(np.asarray(like, dtype=np.float64))
+    ord_l, b_bin, W_win = neighbours(like_ev)
+    B_n = W_win.shape[1]
+    J_lv = len(LOG_VAR)
+    if len(W_win) <= 1 or B_n < 2:
+        return rho_np, window, mean_np
+
+    # 1. Exact posterior-precision-excess weighted monotone PAV trend (0 weight on uninformative 0/1-read genes):
+    Amx = A_ev.max(axis=1, keepdims=True)
+    w_lik = np.exp(np.maximum(A_ev - Amx, -700.0))
+    rho_np_ev = np.maximum(_even_counts(rho_np), 1e-300)
+    w_post = w_lik * rho_np_ev
+    w_post /= np.maximum(w_post.sum(axis=1, keepdims=True), 1e-300)
+    x_hat = _even(mean_np)
+    v_post = np.maximum((w_post * ((x_ev - x_hat[:, None]) ** 2)).sum(axis=1), 1e-6)
+    w_pr = rho_np_ev / np.maximum(rho_np_ev.sum(axis=1, keepdims=True), 1e-300)
+    m_pr = (w_pr * x_ev).sum(axis=1, keepdims=True)
+    v_prior = np.maximum((w_pr * ((x_ev - m_pr) ** 2)).sum(axis=1), 1e-6)
+    info_g = np.minimum(np.maximum(1.0 / v_post - 1.0 / v_prior, 0.0), 1.0 / (WIDTH * WIDTH))
+
+    if not (float(info_g.sum()) > 0.0):
+        return rho_np, window, mean_np
+
+    V_k = W_win[window]
+    info_ord = info_g[ord_l]
+    num_c = np.bincount(b_bin, weights=info_ord * x_hat[ord_l], minlength=B_n)
+    den_c = np.bincount(b_bin, weights=info_ord, minlength=B_n)
+    win_den = V_k @ den_c
+    tr_raw = np.where(win_den > 0.0, (V_k @ num_c) / np.maximum(win_den, 1e-300), float(np.sum(info_g * x_hat) / info_g.sum()))
+
+    stk_v, stk_w, stk_n = [], [], []
+    for bv, bw in zip(tr_raw, win_den):
+        v_c, w_c, n_c = float(bv), float(bw), 1
+        while stk_v and stk_v[-1] < v_c:
+            vp, wp, np_ = stk_v.pop(), stk_w.pop(), stk_n.pop()
+            tot_w = wp + w_c
+            v_c = (vp * wp + v_c * w_c) / tot_w if tot_w > 0.0 else 0.5 * (vp + v_c)
+            w_c = tot_w
+            n_c += np_
+        stk_v.append(v_c); stk_w.append(w_c); stk_n.append(n_c)
+    tr_bin = np.repeat(stk_v, stk_n)
+    trend = np.empty(G_s, dtype=np.float64)
+    trend[ord_l] = tr_bin[b_bin]
+    _, inv_t, cnt_t = np.unique(like_ev, return_inverse=True, return_counts=True)
+    trend = _even(np.bincount(inv_t, weights=trend)[inv_t] / cnt_t[inv_t])
+
+    if lib is not None and hasattr(lib, "law_smyth_poe_c") and J_lv <= 64 and K_x <= 128:
+        can_g = np.ascontiguousarray(np.lexsort((A_ev[:, -1], A_ev[:, 0], like_ev)), dtype=np.int64)
+        lh_grid = np.ascontiguousarray(np.linspace(math.log(_H_MIN_BELL), math.log(_H_MAX_BELL), J_lv), dtype=np.float64)
+        hv_grid = np.ascontiguousarray(np.exp(lh_grid), dtype=np.float64)
+        ch_grid = np.ascontiguousarray(special.digamma(hv_grid) - lh_grid, dtype=np.float64)
+        out_ll = np.empty(J_lv, dtype=np.float64)
+        out_tau, out_lh, out_h, out_ch = np.empty(1), np.empty(1), np.empty(1), np.empty(1)
+        rho_mix = np.empty((G_s, K_x), dtype=np.float64)
+        lib.law_smyth_poe_c(
+            G_s, K_x, J_lv,
+            _ptr(np.ascontiguousarray(w_lik, dtype=np.float64)),
+            _ptr(np.ascontiguousarray(x_ev, dtype=np.float64)),
+            _ptr(np.ascontiguousarray(rho_np_ev, dtype=np.float64)),
+            _ptr(np.ascontiguousarray(LOG_VAR, dtype=np.float64)),
+            _ptr(np.ascontiguousarray(trend, dtype=np.float64)),
+            _ptr(can_g), _ptr(lh_grid), _ptr(hv_grid), _ptr(ch_grid),
+            float(WIDTH), _ptr(out_ll), _ptr(out_tau), _ptr(out_lh), _ptr(out_h), _ptr(out_ch), _ptr(rho_mix),
+        )
+        rho_mix = _even_counts(rho_mix)
+        return rho_mix, window, _expected(A, x, rho_mix)
+
+    # 2. L3-cache-chunked bell convolution `L_bell` (<= 8 MiB temp, zero 100 MiB 3D tensor!):
+    L_bell = np.empty((G_s, J_lv), dtype=np.float64)
+    inv_w = 1.0 / WIDTH
+    _BLK = 2048
+    for g0 in range(0, G_s, _BLK):
+        g1 = min(g0 + _BLK, G_s)
+        z_blk = (x_ev[g0:g1, None, :] - LOG_VAR[None, :, None]) * inv_w
+        H_blk = np.exp(-0.5 * (z_blk * z_blk))
+        L_bell[g0:g1] = np.maximum(np.einsum("gk,gjk->gj", w_lik[g0:g1], H_blk), 1e-300)
+    L_np = np.maximum((w_lik * _even(rho_np)).sum(axis=1), 1e-300)
+
+    dx_lv = LOG_VAR[None, :] - trend[:, None]
+    edx_lv = np.exp(np.clip(-dx_lv, -60.0, 60.0))
+    can_g = np.lexsort((A_ev[:, -1], A_ev[:, 0], like_ev))
+    lh_grid = np.linspace(math.log(_H_MIN_BELL), math.log(_H_MAX_BELL), J_lv)
+    ll_grid = np.empty(J_lv, dtype=np.float64)
+    for m_i, lh in enumerate(lh_grid):
+        hv = math.exp(float(lh))
+        c_h = float(special.digamma(hv)) - float(lh)
+        log_th = -hv * ((dx_lv - c_h) + math.exp(c_h) * edx_lv)
+        th_m = np.exp(np.maximum(log_th - log_th.max(axis=1, keepdims=True), -700.0))
+        th_m /= th_m.sum(axis=1, keepdims=True)
+        L_s = np.maximum(np.sum(L_bell * th_m, axis=1), 1e-300)
+        ll_grid[m_i] = float(np.sum(np.log(0.5 * (L_s + L_np))[can_g]))
+
+    wh_grid = np.exp(np.maximum(ll_grid - ll_grid.max(), -700.0))
+    wh_grid /= wh_grid.sum()
+    lh_opt = float(wh_grid @ lh_grid)
+    h = math.exp(lh_opt)
+    c_h = float(special.digamma(h)) - lh_opt
+    log_th_opt = -h * ((dx_lv - c_h) + math.exp(c_h) * edx_lv)
+    th_sl = np.exp(np.maximum(log_th_opt - log_th_opt.max(axis=1, keepdims=True), -700.0))
+    th_sl /= th_sl.sum(axis=1, keepdims=True)
+
+    L_sf = np.maximum(np.sum(L_bell * th_sl, axis=1), 1e-300)
+    tau = float(np.mean((L_sf / np.maximum(L_sf + L_np, 1e-300))[can_g]))
+
+    # 3. L3-cache-chunked two-sided Smyth log-linear pooling (PoE) + smooth right-tail outlier guard:
+    sig_tot = math.sqrt(float(special.polygamma(1, h)) + WIDTH * WIDTH)
+    rho_mix = np.empty((G_s, K_x), dtype=np.float64)
+    for g0 in range(0, G_s, _BLK):
+        g1 = min(g0 + _BLK, G_s)
+        z_blk = (x_ev[g0:g1, None, :] - LOG_VAR[None, :, None]) * inv_w
+        H_blk = np.exp(-0.5 * (z_blk * z_blk))
+        rho_sl = np.einsum("gj,gjk->gk", th_sl[g0:g1], H_blk)
+        rnp = rho_np_ev[g0:g1]
+        rho_sl_n = np.maximum(rho_sl / np.maximum(rho_sl.max(axis=1, keepdims=True), 1e-300), 1e-300)
+        rho_np_n = np.maximum(rnp / np.maximum(rnp.max(axis=1, keepdims=True), 1e-300), 1e-300)
+        log_poe = tau * np.log(rho_sl_n) + (1.0 - tau) * np.log(rho_np_n)
+        log_poe -= log_poe.max(axis=1, keepdims=True)
+        rho_poe_n = np.exp(np.maximum(log_poe, -700.0))
+        phi_r = special.ndtr((x_ev[g0:g1] - (trend[g0:g1] + c_h)[:, None]) / sig_tot)
+        phi_r2 = phi_r * phi_r
+        w_guard = (1.0 - tau) * (phi_r2 * phi_r2)
+        rho_scale = np.maximum(rnp.max(axis=1, keepdims=True), 1e-300)
+        rho_mix[g0:g1] = np.maximum(((1.0 - w_guard) * rho_poe_n + w_guard * rho_np_n) * rho_scale, 1e-300)
+    rho_mix = _even_counts(rho_mix)
+    return rho_mix, window, _expected(A, x, rho_mix)
 
 
 def _zero(b, var, far, E, s2, lib):
@@ -1006,7 +1152,7 @@ def _evidence(A, bt, b, v, x2, s2, q, pi, rho, c0, delta, tail, lib, odd, order,
         ze = np.maximum.accumulate(_inv_tail_at(rt, np.exp(lP[g].astype(np.float64))))
         j = np.clip(np.searchsorted(ze[1:J - 1], NOISE), 0, J - 2)
         d = ze[j + 1] - ze[j]
-        re = np.sqrt(E[g])
+        re = np.sqrt(np.maximum(E[g] - E[g, 0], 0.0))
         rE[g] = re[j] + np.where(d > 1e-9, np.maximum((NOISE - ze[j]) / np.maximum(d, 1e-300), 0.0), 0.0) * (re[j + 1] - re[j])
     back = np.empty(G, dtype=np.int64)
     back[order] = np.arange(G)
@@ -1123,6 +1269,88 @@ def orthogonal_design(X0, X1, block=None):
 
 FAR = 4.0 ** np.arange(-3.0, 4.0)  # how much larger than usual the variance of a donor's effect may, rarely, be
 
+
+
+_LOG_PMIN = math.log(1e-300)
+
+
+
+def _smyth_moderated_pown(pown, A, bt, v_cal, x, rho, q, free_df, cr2_df, delta, odd, order):
+    if delta > 0.0 or free_df <= 4:
+        return pown
+    G_n = len(pown)
+    if G_n < 2:
+        return pown
+    w_nu = float(free_df - 4) / float(free_df - 2)
+
+    w_p = np.exp(np.maximum(A - A.max(axis=1, keepdims=True), -700.0)) * rho
+    w_p /= np.maximum(w_p.sum(axis=1, keepdims=True), 1e-300)
+    inv_sd = 1.0 / np.sqrt(np.maximum(v_cal, 1e-300))
+    if bt.ndim == 2:
+        z_bar_sq = ((w_p * (bt * inv_sd)).sum(axis=1)) ** 2
+    else:
+        z_vec = np.einsum("gk,gkj->gj", w_p, bt * inv_sd[:, :, None])
+        z_bar_sq = np.sum(z_vec * z_vec, axis=1)
+    f_stat = z_bar_sq / float(q)
+
+    r_cs = np.cumsum(rho / np.maximum(rho.sum(axis=1, keepdims=True), 1e-300), axis=1)
+    ga_i = np.arange(G_n)
+    x_q25 = x[ga_i, np.clip(np.sum(r_cs < 0.25, axis=1), 0, x.shape[1] - 1)]
+    x_q75 = x[ga_i, np.clip(np.sum(r_cs < 0.75, axis=1), 0, x.shape[1] - 1)]
+    sig_iqr = max(float(np.median(x_q75 - x_q25)) / (2.0 * float(special.ndtri(0.75))), float(0.25 * WIDTH))
+    d0_prior = 2.0 * _inv_trigamma_scalar(sig_iqr * sig_iqr)
+    df_tot = float(free_df) + d0_prior
+    if cr2_df is not None and np.isfinite(cr2_df):
+        df_tot = min(df_tot, float(cr2_df))
+
+    a_b, b_b = 0.5 * df_tot, 0.5 * float(q)
+    u_b = df_tot / np.maximum(df_tot + z_bar_sq, 1e-300)
+    p_mod = special.betainc(a_b, b_b, u_b)
+    lp_mod_ord = np.log(np.maximum(p_mod, 1e-300))
+    under = p_mod <= 1e-290
+    if np.any(under):
+        fu = np.maximum(f_stat[under], 1.0)
+        log_B = float(special.betaln(a_b, b_b))
+        uu = df_tot / (df_tot + float(q) * fu)
+        lp_mod_ord[under] = np.maximum(a_b * np.log(np.maximum(uu, 1e-300)) + (b_b - 1.0) * np.log1p(-uu) - math.log(a_b) - log_B, _LOG_PMIN)
+
+    back = np.empty(G_n, dtype=np.int64)
+    back[order] = np.arange(G_n)
+    lp_mod = lp_mod_ord[back]
+    lp_own = np.log(np.maximum(pown, 1e-300))
+
+    lg_bonf = math.log(float(G_n + 1))
+    beta_bonf = special.ndtr((-lp_own - 2.0 * lg_bonf) / lg_bonf)
+    if odd is not None:
+        w_eff = w_nu * beta_bonf * (1.0 - np.clip(odd[0].sum(axis=1)[back], 0.0, 1.0))
+    else:
+        w_eff = w_nu * beta_bonf
+    return _even_counts(np.exp(np.clip((1.0 - w_eff) * lp_own + w_eff * lp_mod, _LOG_PMIN, 0.0)))
+
+
+def _donor_share_ebsafe_pown(pown, beyond, table, lP, share, w_eb, backend):
+    G_n = len(beyond)
+    w_mass = min(max(float(w_eb), 0.0), 1.0)
+    if G_n <= 1 or w_mass <= 0.0:
+        return pown
+    E_b = np.ascontiguousarray(np.maximum(table - table[:, :1], 0.0), dtype=np.float32)
+    b_pos = np.maximum(beyond, 1e-30)
+    grid = np.exp(_levels(np.log(b_pos), 256))
+    tail_p = _pool(E_b, lP, grid, _lib(backend))
+    valid = tail_p > 1e-300
+    if int(valid.sum()) < 2:
+        return pown
+    lp_own = np.log(np.maximum(pown, 1e-300))
+    g_v = grid[valid]
+    lp_v = np.log(tail_p[valid])
+    lp_pool = np.interp(b_pos, g_v, lp_v)
+    over = b_pos > g_v[-1]
+    if np.any(over) and g_v[-1] > g_v[-2]:
+        sl_end = min((lp_v[-1] - lp_v[-2]) / (g_v[-1] - g_v[-2]), 0.0)
+        lp_pool = np.where(over, np.maximum(lp_v[-1] + sl_end * (b_pos - g_v[-1]), _LOG_PMIN), lp_pool)
+    alpha = 0.5 * np.clip(share, 0.0, 1.0) * w_mass
+    lp_safe = np.maximum(lp_own, lp_pool)
+    return _even_counts(np.exp(np.clip((1.0 - alpha) * lp_own + alpha * lp_safe, _LOG_PMIN, 0.0)))
 
 def _odd_donors(fits, A, x, rho, E):
     """One donor's effect in one gene is, rarely, far larger than the gene's donors vary: a gene the donor lacks, say. How often and how far is learned from every donor of every gene, each
@@ -1431,6 +1659,7 @@ def _short_half(level, b, median, lib):
     return np.array([median(row) for row in (level @ b.T)])
 
 
+
 def fit_node(C, LL, X, q=1, *, keep=None, off=None, pc=None, wt=None, sizes=True, depth=None, delta=0.0, unit=None, samples=None, cluster=None, backend="auto"):
     """Fit one node. C: donors x genes counts, an array or `Counts` (every donor with exposure); keep: genes used, each of them seen (None: all); LL: log size of every donor;
     X: design from `orthogonal_design`, tested coefficients last; off: log exposures relative to LL; pc: variance added by the donor's own cells, donors x genes or
@@ -1574,8 +1803,11 @@ def fit_node(C, LL, X, q=1, *, keep=None, off=None, pc=None, wt=None, sizes=True
     e, pown, table, lP, rE, s = _evidence(A, bt, b, v_cal, x, s2, q, pi, rho, c0, delta, tail, lib, odd, order, ref_tail=ref_tail)
     size = np.empty(D)
     size[turn] = LL
+    beyond = np.maximum(e - table[:, 0], 0.0)
+    pown = _smyth_moderated_pown(pown, A, bt, v_cal, x, rho, q, D - p, cr2_df, delta, odd, order)
+    pown = _donor_share_ebsafe_pown(pown, beyond, table, lP, s[:, 6], float(pi[1:].sum()), backend)
     return {
-        "evidence": e, "p_own": pown, "E": table, "lP": lP, "rE": rE, "effect": s[:, 0], "var": s[:, 1], "donor_var": np.exp(s[:, 2]),
+        "evidence": e, "beyond": beyond, "p_own": pown, "E": table, "lP": lP, "rE": rE, "effect": s[:, 0], "var": s[:, 1], "donor_var": np.exp(s[:, 2]),
         "shrunk": s[:, 3], "lfsr": np.minimum(s[:, 4], 1.0 - s[:, 4]), "p_null": s[:, 5], "share": s[:, 6], "log_size": size, "residual": residual, "molecules": total,
         "free": D - p, "effect_prior": pi, "loglik": ll, "window": float(np.r_[1.0, WINDOWS][window]),
     }
@@ -1699,7 +1931,7 @@ def summed_pvalues(nodes, G, *, directions=64, seed=0, backend="auto"):
     for i, n in enumerate(nodes):
         ix = n["genes"]
         has[ix, i], share[ix, i] = 1, n["share"]
-        T[ix] += n["evidence"]
+        T[ix] += n.get("beyond", n["evidence"])
         size[ix] += n["molecules"]
         single_p[ix] = n["p_own"]
     cnt = has.sum(axis=1)
@@ -2217,7 +2449,7 @@ def infer(st, states, X0, X1, *, block=None, off=None, wt=None, delta=0.0, cells
             w = _relative(w)
             if o is not None and not np.isfinite(o).all():  # no exposure, no information
                 here = np.isfinite(o)
-                o, w = np.where(here, o, 0.0), here.astype(np.float64) if w is None else _relative(w * here)
+                o, w = np.where(here, o, 0.0), (None if here.all() else here.astype(np.float64)) if w is None else _relative(w * here)
             total = C.totals(lib)[0]
             seen = total > 0 if w is None else np.einsum("dg,dg->g", C.dense(), w) > 0
             if w is not None:
@@ -2263,19 +2495,28 @@ def infer(st, states, X0, X1, *, block=None, off=None, wt=None, delta=0.0, cells
         ok, u = w > 0, np.where(w > 0, w, 1.0)
         return ok, b / u / LN2, s / u / LN2, 1.0 / np.sqrt(u) / LN2, l
 
-    by_state = []
-    for k in states:
-        group = []
-        by_state.append(group)
-        there, genes = np.flatnonzero(np.asarray(st["L"][k]) > 0), np.flatnonzero(np.asarray(st["C"][k]).sum(axis=0) > 0)
+    known = st.setdefault("copies", {})  # the same for every question asked of these sums
+    has_omp = False
+    cur_t = 1
+    if lib is not None:
+        _has_omp = getattr(lib, "law_has_openmp_c", None)
+        if _has_omp is not None:
+            _has_omp.restype = ctypes.c_int
+            has_omp = bool(_has_omp())
+        _pw = getattr(lib, "pql_workers_c", None)
+        if _pw is not None:
+            _pw.restype = ctypes.c_int
+            cur_t = max(1, int(_pw()))
+
+    def _run_one_state(k_st):
+        grp_out = []
+        there = np.flatnonzero(np.asarray(st["L"][k_st]) > 0)
+        genes = np.flatnonzero(np.asarray(st["C"][k_st]).sum(axis=0) > 0)
         if there.size == 0 or genes.size == 0:
-            continue
+            return k_st, None, grp_out
         if spread and not testable(X0[there], X1[there], None if block is None else block[there], replicated=True):
-            continue  # one sample's cells, however many, do not show how samples of its arm differ
-        known = st.setdefault("copies", {})  # the same for every question asked of these sums
-        if cells is None and k not in known:
-            known[k] = copies_per_molecule(st, k, lib)
-        copies = known[k] if cells is None else None
+            return k_st, None, grp_out
+        cp_k = known[k_st] if (cells is None and k_st in known) else (copies_per_molecule(st, k_st, lib) if cells is None else None)
         blk_there = None if block is None else block[there]
         for kind, rows, inv, head, X, dims, back in comparisons(X0[there], X1[there], blk_there):
             cl_node = None
@@ -2283,9 +2524,36 @@ def infer(st, states, X0, X1, *, block=None, off=None, wt=None, delta=0.0, cells
                 bk_sub = blk_there[head]
                 if any(int(np.sum(bk_sub == bv)) > 1 + dims for bv in np.unique(bk_sub)):
                     cl_node = bk_sub
-            node = fit(kind, partial(_read, st, k, there, genes, rows, inv, head, X, off, wt, copies, cells, spread, lib, independent=cl_node is None), X, dims, back, genes, first[kind][there[head]], cluster=cl_node)
+            node = fit(kind, partial(_read, st, k_st, there, genes, rows, inv, head, X, off, wt, cp_k, cells, spread, lib, independent=cl_node is None), X, dims, back, genes, first[kind][there[head]], cluster=cl_node)
             if node is not None:
-                group.append(node)
+                grp_out.append(node)
+        return k_st, cp_k, grp_out
+
+    if has_omp and len(states) >= 2 and cur_t >= 4 and st.get("squares") is None:
+        from concurrent.futures import ThreadPoolExecutor
+        inner_t = max(1, math.isqrt(cur_t))
+        n_outer = min(len(states), max(1, cur_t // inner_t))
+        _set_t = lib.law_set_threads_c
+        _set_t.argtypes = [ctypes.c_int]
+        _set_t.restype = ctypes.c_int
+        prev_t = int(_set_t(int(inner_t)))
+        try:
+            with ThreadPoolExecutor(max_workers=n_outer) as ex:
+                st_res = list(ex.map(_run_one_state, states))
+        finally:
+            _set_t(int(prev_t))
+        by_state = []
+        for k_st, cp_k, grp_out in st_res:
+            if cells is None and cp_k is not None and k_st not in known:
+                known[k_st] = cp_k
+            by_state.append(grp_out)
+    else:
+        by_state = []
+        for k_st in states:
+            _, cp_k, grp_out = _run_one_state(k_st)
+            if cells is None and cp_k is not None and k_st not in known:
+                known[k_st] = cp_k
+            by_state.append(grp_out)
 
     nodes = [n for group in by_state for n in group]
     out = {name: np.full((K, G), np.nan) for name in ("log2fc", "shrunk", "se", "lfsr", "pval")}

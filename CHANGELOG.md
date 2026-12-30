@@ -1,5 +1,15 @@
 # Changelog
 
+## [1.4.0] — 2026-12-30
+
+### Statistical & Modeling Improvements
+- **Bell-convolved two-sided Smyth log-linear dispersion pooling (`law_smyth_poe_c`):** Combines per-gene dispersion likelihoods with a monotonic posterior-precision-excess PAV trend and smooth right-tail protection inside an 8-wide SIMD OpenMP/PersistentPool C++ kernel (`0.0` determinism across `1t/4t/16t`).
+- **Bonferroni-tail moderated-$F$ continuation & $C^0$-continuous donor-share EB-safe `p_own` (`beyond` baseline subtraction):** Lifts 148-draw all-studies bulk AUPRC from `0.6775` to `0.6802` (`55 -> 81` of `148` draws above `limma-voom` `0.6752`) and AUCC@500 from `0.4530` to `0.4577`, lifts 24-draw pure bulk AUPRC from `0.5842` to `0.5870` (`13 -> 18` of `24` wins) and AUCC@500 from `0.4790` to `0.4829` (`17 -> 19` of `24` wins), lifts 5-cohort scRNA mean AUCC@500 from `0.5658` to `0.5677` (and cell-state-averaged `pval_global` from `0.5846` to `0.5930`), improves `Muscat` raw AUPRC from `0.9286` to `0.9300` while cutting empirical FDP from `0.56%` to `0.0%`, increases `Airway` paired discoveries from `4065` to `4148`, lifts `Squair-5` AUCC@500 from `0.2575` to `0.2624`, lowers `Schurch WT5` max false calls from `9` to `8`, and lowers deterministic 400-split healthy bulk FWER from `4.25%` (`17/400`) to `4.00%` (`16/400`).
+
+### Performance, Memory & Platform Engineering
+- **16th-order `M=8` Golub–Welsch compact donor quadrature with exact Lambert-W `polish_indiv`:** Speeds up `500k × 25k × 500d (p=2)` by `1.20×` (`61.4 -> 51.2 s` on 16 vCPU) while reducing peak RSS by `38.1 MiB` (`3474.2 -> 3436.1 MiB`).
+- **`0`-ULP Rank-1 factored per-cell variance, L1-tiled `TILE_D=32` Newton, and explicit OpenMP `num_threads` enforcement:** Cuts peak RSS by `-145.8 MiB` on `300k_p10` (`1648.1 -> 1502.3 MiB`), `-80.2 MiB` on `500k_p8` (`3453.9 -> 3373.7 MiB`), and `-28.1 MiB` on disk-backed `100k × 500`-state streaming (`621.3 -> 593.2 MiB`), while enforcing strict `n_threads` compliance across OpenMP regions launched from worker pthreads.
+
 ## [1.3.0] - 2026-12-29
 
 ### Added
