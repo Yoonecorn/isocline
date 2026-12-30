@@ -233,3 +233,35 @@ def test_profile_envelopes_keep_real_relocations_and_all_molecules():
         np.testing.assert_array_equal(projected["squares"](k), fresh["squares"](k))
     for key in ("L", "S2", "S3", "S4", "count", "full"):
         np.testing.assert_array_equal(projected[key], fresh[key])
+
+
+def test_nearest_resolves_float_ties_and_equal_distances_in_row_order():
+    lib = _backends._load_cpp_lib()
+    if lib is None:
+        pytest.skip("requires the native backend")
+    e = 2.0 ** -32
+    F = np.array([[0., 0.], [1. + e, 0.], [-1., 0.], [1., 0.], [-1. + e, 0.], [-1., 0.]])
+    cells = np.array([0, 1, 3, 5, 2])
+    for k in (1, 3, len(F)):
+        expected = []
+        for i in cells:
+            order = np.lexsort((np.arange(len(F)), np.sum((F - F[i]) ** 2, axis=1)))
+            expected.append(F[np.sort(order[:k])].mean(axis=0))
+        np.testing.assert_array_equal(sg._nearby(F, cells, k, lib), expected)
+
+
+def test_one_pass_gap_replays_ambiguous_bins_and_has_no_zero_rank_split():
+    lib = _backends._load_cpp_lib()
+    if lib is None:
+        pytest.skip("requires the native backend")
+    z = np.r_[0., 512., np.repeat([96., 160., 352., 416.], 9)]
+    z[2:] *= 1. + 1.e-9
+    z[2::2] = np.nextafter(z[2::2], 0.)
+    donors = np.repeat(np.arange(32, dtype=np.int32), z.size)
+    F = np.tile(z, 32)[:, None]
+    axes = np.array([[1.], [-1.], [0.]])
+    for cloud, start in ((F, axes), (F[:, :0], axes[:, :0])):
+        reference = sg._pursue(cloud, donors, 32, start, 1, None)
+        actual = sg._pursue(cloud, donors, 32, start, 1, lib)
+        for left, right in zip(actual, reference):
+            np.testing.assert_array_equal(left, right)

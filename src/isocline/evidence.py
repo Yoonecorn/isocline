@@ -58,12 +58,12 @@ def configure(lib):
         "law_pair_free_c": [at],
         "law_pair_order_c": [at, i, i, i, _D, _I, _U, _D],
         "law_pair_cr2_c": [i, i64, i, i, at, _I] + [_D] * 6 + [_U],
-        "law_final_cr2_c": [at] + [_D] * 7 + [_U, _D],
+        "law_final_cr2_c": [at, i64, _I] + [_D] * 8 + [_U, _D],
         "law_close_c": [at],
         "law_contrast_order_c": [i64, i64, i64, _D, _D, _D],
         "law_shift_c": [at, _D, _D],
         "law_look_c": [at, f64, f64, f64, i, _D, i64, _D, _D],
-        "law_fit_c": [at, _D, _D, _D, _B, _I, _I, i64, f64, _D],
+        "law_fit_c": [at, _D, _D, _D, _B, _I, _I, i64, f64, _D, f64],
         "law_offsets_c": [at, _D, _D],
         "law_apart_c": [at, _D, _D, f64],
         "law_scores_c": [at, _D, i, _D, _D, _D, _D],
@@ -81,7 +81,7 @@ def configure(lib):
         "law_per_donor_scan_c": [i64, i64, at, i, _I, _D, _D, _D, _D],
         "law_evidence_c": [i64, i, i, i, i, i, i] + [_D] * 8 + [f64, f64, _D, _I, _D, _D, i, f64, _D, i, _D, _D, _D, _D, _F, _F, _F, _D],
         "law_pool_c": [i64, i, i64, _F, _F, _D, _D],
-        "law_sum_own_c": [i, i64, _I, i, i, i, _F, _U, _D, _D, _D, i, f64, _D, _D, _I, i64, _D, _D],
+        "law_sum_indexed_c": [i, i64, _I, i, i, i, ctypes.POINTER(at), _I, _D, _D, _D, i, f64, _D, _D, _I, i64, _D, _D],
         "law_cr2_c": [i, i64, i, i, _D, _D, _D, _D, _D, _D, _D, _D, _D, _D, _U, _D],
         "law_pursue_c": [i64, i, _D, _L, i, i, _D, i, i, _I, _L, _D],
         "law_gaps_c": [i64, i, _D, _L, i, i, _I, _L, _D],
@@ -100,7 +100,7 @@ def configure(lib):
     for name, args, back in (
         ("law_pair_table_c", [i, i64, *source] + [_D] * 4 + [_I], at),
         ("law_pair_open_c", [at, i, i64, i, i, _I] + [_D] * 5, at),
-        ("law_final_rows_c", [at], _D),
+        ("law_final_cells_c", [at], _D),
         ("law_open_c", [i64, i64, i, i, *source, i64] + [_D] * 8 + [_I], at),
         ("law_table_c", [at, i, i, i, f64, f64, f64, f64, f64] + [_D] * 5, i64),
         ("law_shapes_c", [i64, i, i, _D, _D, _I, _D, f64, i, _I, i, _D, f64, _D, _D], i),
@@ -246,18 +246,37 @@ class Fits:
 
     __del__ = close
 
-    def final_rows(self, pc, order):
-        """Use the fitted donor offsets as transient, unrounded variance storage."""
-        slot = self.lib.law_final_rows_c(self.node)
-        if not slot:
-            raise ValueError("This node has no final variance workspace.")
-        rows = np.ctypeslib.as_array(slot, shape=self.shape)
-        if isinstance(pc, tuple):
-            np.multiply.outer(pc[0], pc[1][order], out=rows)
-            np.log1p(rows, out=rows)
-        else:
-            np.take(pc, order, axis=1, out=rows)
-        return rows
+    def final_variance(self, span, order, LL, coef, E, off, pc, wt, fwl=False):
+        """Use the just-fitted counts, then retire the node. No more fits are possible.
+
+        Robust scores read unrounded cell variances, unlike the fit. If they
+        factor into one number per gene and per donor, expand them directly
+        into the node's now-unused variance buffer. No view escapes its owner.
+        """
+        try:
+            D, G = self.shape
+            R, nu, ok = np.empty(G), np.empty(G), np.empty(G, dtype=np.uint8)
+            fwl_buf = np.ones(G, dtype=np.float64) if fwl else None
+            if isinstance(pc, tuple):
+                address = self.lib.law_final_cells_c(self.node)
+                if not address:
+                    raise ValueError("Fitted cell variances expected.")
+                cells = np.ctypeslib.as_array(address, shape=(G, D))
+                np.multiply(pc[1][order, None], pc[0][None, :], out=cells)
+                np.log1p(cells, out=cells)
+                del cells
+                pc = None
+            a = [np.ascontiguousarray(x, dtype=np.float64) for x in (LL, coef, E)]
+            off_c = None if off is None else np.ascontiguousarray(off, dtype=np.float64)
+            pc_c  = None if pc is None else np.ascontiguousarray(pc, dtype=np.float64)
+            wt_c  = None if wt is None else np.ascontiguousarray(wt, dtype=np.float64)
+            self.lib.law_final_cr2_c(
+                self.node, span, _ptr(order),
+                *map(_ptr, (*a, off_c, pc_c, wt_c, R, nu, ok, fwl_buf)),
+            )
+            return R, nu, ok.astype(bool), fwl_buf
+        finally:
+            self.close()
 
     def shift(self, m, zero=None):
         """Sizes of the donors change by the factor exp(m); zero: what this takes from the tested coefficients."""
@@ -269,10 +288,10 @@ class Fits:
         self.lib.law_look_c(self.node, FIRST, *RANGE, len(grid), _ptr(grid), every, _ptr(x), _ptr(A))
         return A
 
-    def fit(self, E):
+    def fit(self, E, tol=1e-6):
         """Coefficients and the variance of the tested ones at one donor variance per gene."""
         coef, var = np.empty((self.shape[1], self.p)), np.empty(self.shape[1])
-        self.lib.law_fit_c(self.node, _ptr(E), _ptr(coef), _ptr(var), None, None, None, 0, 0.0, None)
+        self.lib.law_fit_c(self.node, _ptr(E), _ptr(coef), _ptr(var), None, None, None, 0, 0.0, None, float(tol))
         return coef, var
 
     def residuals(self, E, order, unit, samples, wide):
@@ -280,7 +299,7 @@ class Fits:
         donor's effect had variance `wide` more, as far as its residual could not show it."""
         coef, var, lone = np.empty((self.shape[1], self.p)), np.empty(self.shape[1]), np.empty(self.shape[1])
         R = np.zeros((self.shape[1], samples), dtype=np.int8)
-        self.lib.law_fit_c(self.node, _ptr(E), _ptr(coef), _ptr(var), _ptr(R), _ptr(np.ascontiguousarray(order, dtype=np.int64)), _ptr(np.ascontiguousarray(unit, dtype=np.int64)), samples, float(wide), _ptr(lone))
+        self.lib.law_fit_c(self.node, _ptr(E), _ptr(coef), _ptr(var), _ptr(R), _ptr(np.ascontiguousarray(order, dtype=np.int64)), _ptr(np.ascontiguousarray(unit, dtype=np.int64)), samples, float(wide), _ptr(lone), 1e-6)
         return R, lone
 
     def offsets(self, E):
@@ -353,6 +372,7 @@ class _FitsNumpy:
 
     def shift(self, m, zero=None):
         self.l = self.l + m[:, None]
+        if zero is None: self._look_cache = None
         if zero is not None:
             self.be[:, -self.q:] -= zero
 
@@ -414,6 +434,7 @@ class _FitsNumpy:
         likelihood lies."""
         G, (low, high) = self.shape[1], RANGE
         S1, fr, one, live = np.zeros(G), np.zeros(G), np.zeros(G), np.arange(G)
+        cap, prev_s = np.full(G, 2.5), np.zeros(G)
         for it in range(25):
             E = np.exp(self.x[live])
             ph, u, wt = E[None] + self.pc[:, live], self.u[:, live], self.wt[:, live]
@@ -425,7 +446,12 @@ class _FitsNumpy:
             r, h = E * m * v, np.minimum(h, 1.0)
             a = np.sum(wt * (E * (u / ph) ** 2 - r * (1.0 - h) - r * v * u) - h * v * v * E * (u / ph), axis=0)
             S1[live], fr[live], one[live] = a, np.sum(wt * r * (1.0 - h), axis=0), np.sum(wt * (1.0 - h), axis=0)
-            s = np.clip(self.x[live] + np.clip(a / np.maximum(np.sum(wt * r * r * (1.0 - h), axis=0), 1e-300), -2.5, 2.5), low, high) - self.x[live]
+            raw = a / np.maximum(np.sum(wt * r * r * (1.0 - h), axis=0), 1e-300)
+            ap = np.abs(prev_s[live])
+            osc = (raw * prev_s[live] < 0.0) & (np.abs(raw) > 0.5 * ap)
+            cap[live] = np.where(osc, np.minimum(cap[live], ap) * 0.5, cap[live])
+            s = np.clip(self.x[live] + np.clip(raw, -cap[live], cap[live]), low, high) - self.x[live]
+            prev_s[live] = s
             go = np.maximum(np.abs(s), big) >= tol
             if it < 24:
                 self.x[live[go]] += s[go]
@@ -443,11 +469,12 @@ class _FitsNumpy:
     def look(self, grid, every=1):
         self.u, self.x = self._begin(math.exp(FIRST) + self.pc, self.p, self.be), np.full(self.shape[1], FIRST)
         r = self._locate(0.1)
+        if every == 1: self._look_cache = r
         t = np.exp(grid)[None] + r["s"][:, None]
         return np.where((np.arange(self.shape[1]) // 8 % every == 0)[:, None], -0.5 * r["free"][:, None] * (np.log(t) + r["S"][:, None] / t), 0.0)
 
-    def fit(self, E):
-        F = self._run(E, self.p, self.be, self.u, True, 100, 1e-6)[1]
+    def fit(self, E, tol=1e-6):
+        F = self._run(E, self.p, self.be, self.u, True, 100, tol)[1]
         return self.be.copy(), self._var(F)
 
     def _state(self, E):
@@ -470,6 +497,7 @@ class _FitsNumpy:
         return weighted_medians(np.where(on, np.log(np.where(on, self.C, 1.0)) - e, 0.0), np.where(on, self.wt * m / (1.0 + (E[None] + self.pc) * m), 0.0), None)
 
     def apart(self, E, X, tol):
+        self._look_cache = None
         e = np.minimum(self.l + self.X @ self.be.T, 40.0)
         m, T, all_ = np.exp(e), np.zeros(self.shape), np.zeros(self.shape[0])
         for d in range(self.shape[0]):
@@ -527,7 +555,7 @@ class _FitsNumpy:
     def table(self):
         (D, G), p, (low, high) = self.shape, self.p, RANGE
         N, (fine, flat) = _nodes(D - p), _steps(D - p)
-        r = self._locate(0.25)
+        r = self._look_cache if self._look_cache is not None else self._locate(0.25)
         lo, hi = self._ends(r)
         out, todo, whole = [np.empty((G, POINTS)) for _ in range(5)], np.arange(G), self.__dict__.copy()
         for _ in range(3):  # N points, or twice as many, for genes whose polynomial does not follow the likelihood
@@ -541,8 +569,17 @@ class _FitsNumpy:
                 top, at, wide = ll.max(axis=1), np.arange(todo.size), np.maximum(0.5 * (z - a), 0.5)
                 full = ll >= (top - 40.0)[:, None]
                 first, last = np.maximum(np.argmax(full[:, 1:], axis=1), 0), N - 1 - np.argmax(full[:, -2::-1], axis=1)
-                na = np.where(ll[:, 0] > top - 16.0, np.maximum(a - wide, low), np.where(first > 0, x[at, first], a))
-                nz = np.where(ll[:, -1] > top - 16.0, np.minimum(z + wide, high), np.where(last < N - 1, x[at, last], z))
+                goal_ll = top - 36.0
+                f1 = np.minimum(first + 1, N - 1)
+                dl_lo = ll[at, f1] - ll[at, first]
+                fr_lo = np.where((ll[at, f1] > goal_ll) & (dl_lo > 1e-12), np.clip((goal_ll - ll[at, first]) / np.where(dl_lo > 1e-12, dl_lo, 1.0), 0.0, 1.0), 0.0)
+                cut_lo = x[at, first] + fr_lo * (x[at, f1] - x[at, first])
+                l1 = np.maximum(last - 1, 0)
+                dl_hi = ll[at, l1] - ll[at, last]
+                fr_hi = np.where((ll[at, l1] > goal_ll) & (dl_hi > 1e-12), np.clip((goal_ll - ll[at, last]) / np.where(dl_hi > 1e-12, dl_hi, 1.0), 0.0, 1.0), 0.0)
+                cut_hi = x[at, last] - fr_hi * (x[at, last] - x[at, l1])
+                na = np.where(ll[:, 0] > top - 16.0, np.maximum(a - wide, low), np.where(first > 0, cut_lo, a))
+                nz = np.where(ll[:, -1] > top - 16.0, np.minimum(z + wide, high), np.where(last < N - 1, cut_hi, z))
                 redo = ((na != a) | (nz != z)) & (turn < 9)
                 *new, left = _interpolated(x, ll, b, v, root, v4, a, z, ends, fine, flat)
                 for o, n in zip(out, new):
@@ -871,7 +908,7 @@ def _tail_at(tab, z):
     i = xc.astype(int)
     out = tab[i] + (xc - i) * (tab[i + 1] - tab[i])
     t_end = float(tab[-1])
-    if t_end > 1e-250 and nz >= 3 and float(tab[-2]) > t_end:
+    if t_end > 1e-295 and nz >= 3 and float(tab[-2]) > t_end:
         over = x >= (nz - 1)
         if np.any(over):
             slope = math.log(float(tab[-2]) / t_end) / math.log((nz - 1) / (nz - 2))
@@ -884,7 +921,7 @@ def _inv_tail_at(tab, p):
     out = np.interp(p_arr, tab[::-1], ZFINE[::-1])
     t_end = float(tab[-1])
     nz = len(tab)
-    if t_end > 1e-250 and nz >= 3 and float(tab[-2]) > t_end:
+    if t_end > 1e-295 and nz >= 3 and float(tab[-2]) > t_end:
         under = p_arr < t_end
         if np.any(under):
             slope = math.log(float(tab[-2]) / t_end) / math.log((nz - 1) / (nz - 2))
@@ -934,7 +971,7 @@ def _evidence(A, bt, b, v, x2, s2, q, pi, rho, c0, delta, tail, lib, odd, order,
         if odd is None:
             return p
         off, far = odd[0].sum(axis=1), np.maximum(np.abs((w * z).sum(axis=1)) - delta, 0.0)[:, None] / np.sqrt(mean[:, None] * (1.0 + odd[1]))
-        o = (odd[0] * _tail_at(tail, np.minimum(far, ZMAX))).sum(axis=1)
+        o = (odd[0] * _tail_at(tail, far)).sum(axis=1)
         return np.where(off < 1.0, (1.0 - off) * p + o, o / np.maximum(off, 1e-300))
 
     for j in range(-1, J):
@@ -950,7 +987,7 @@ def _evidence(A, bt, b, v, x2, s2, q, pi, rho, c0, delta, tail, lib, odd, order,
             E[:, j], lP[:, j] = ev, np.log(np.maximum(pv, 1e-300))
             continue
         e0, p0 = ev, pv
-        neg = np.where(widths > 0, special.ndtr(-la * b[:, None, :] / np.sqrt(np.maximum(la * v[:, None, :], 1e-300))), 0.5)
+        _uz = la * b[:, None, :] / np.sqrt(np.maximum(la * v[:, None, :], 1e-300)); neg = np.where(widths > 0, np.where(_uz >= 0.0, 0.5 * _tail_at(tail, _uz), 1.0 - 0.5 * _tail_at(tail, -_uz)), 0.5)
         zero = np.zeros(G)
         summ = np.stack([(w * b).sum(1), (w * v).sum(1), (w * x2).sum(1), ((d * la).sum(1) * b).sum(1) / tot if q == 1 else zero, (d * neg).sum((1, 2)) / tot if q == 1 else zero,
                          d[:, s2 == 0].sum((1, 2)) / tot, (w * share).sum(1)], axis=1)
@@ -1218,7 +1255,7 @@ def _fwl_replication_scale(LL, X, q, coef, E_vec, off, pc, wt, inv_cl, C_n):
     return out
 
 
-def _cluster_cr2_eb(C_mat, LL, X, q, coef, E_vec, off, pc, wt, cluster, lib=None, pc_fwl=None, fwl=True):
+def _cluster_cr2_eb(C_mat, LL, X, q, coef, E_vec, off, pc, wt, cluster, lib=None, pc_fwl=None, fwl=True, *, fits=None, order=None):
     """Bell-McCaffrey cluster-robust CR2 sandwich variance ratio + Satterthwaite df + Smyth EB moderation.
 
     Uses the exact log-normal-Poisson Laplace score u_hat / phi (so homoscedastic log-normal nulls have R == 1.000
@@ -1235,6 +1272,17 @@ def _cluster_cr2_eb(C_mat, LL, X, q, coef, E_vec, off, pc, wt, cluster, lib=None
     if C_n <= 1:
         return np.ones(G), math.inf
 
+    if fits is not None:
+        R_g, nu_g, ok_b, fwl_out = fits.final_variance(
+            C_mat.shape[1], order, LL, coef, E_vec, off, pc, wt,
+            fwl=bool(fwl and not isinstance(C_mat, _PairTable)),
+        )
+        res = _eb_cr2_scale(R_g, nu_g, ok_b)
+        if fwl_out is None:
+            return res
+        sc, df = res
+        return np.clip(sc * fwl_out, 1.0, 1e6), df
+
     if C_n == D and lib is not None and hasattr(lib, 'law_cr2_c'):
         R_g = np.ones(G, dtype=np.float64)
         nu_g = np.full(G, float(max(D - p, 1)), dtype=np.float64)
@@ -1247,17 +1295,16 @@ def _cluster_cr2_eb(C_mat, LL, X, q, coef, E_vec, off, pc, wt, cluster, lib=None
         pc_c = None if pc is None else np.ascontiguousarray(pc, dtype=np.float64)
         wt_c = None if wt is None else np.ascontiguousarray(wt, dtype=np.float64)
         fwl_buf = np.ones(G, dtype=np.float64) if (fwl and not isinstance(C_mat, _PairTable)) else None
-        if isinstance(C_mat, Fits):
-            lib.law_final_cr2_c(C_mat.node, _ptr(LL_c), _ptr(cf_c), _ptr(E_c), _ptr(off_c), _ptr(wt_c), _ptr(R_g), _ptr(nu_g), _ptr(ok_u8), _ptr(fwl_buf))
-        elif isinstance(C_mat, _PairTable):
+        if isinstance(C_mat, _PairTable):
             lib.law_pair_cr2_c(D, G, p, q, C_mat.address, _ptr(C_mat.at), _ptr(LL_c), _ptr(X_c), _ptr(cf_c), _ptr(E_c), _ptr(R_g), _ptr(nu_g), _ptr(ok_u8))
         else:
             C_c = np.ascontiguousarray(C_mat, dtype=np.float64)
             lib.law_cr2_c(D, G, p, q, _ptr(C_c), _ptr(LL_c), _ptr(X_c), _ptr(cf_c), _ptr(E_c), _ptr(off_c), _ptr(pc_c), _ptr(wt_c), _ptr(R_g), _ptr(nu_g), _ptr(ok_u8), _ptr(fwl_buf))
-        sc, df = _eb_cr2_scale(R_g, nu_g, ok_u8.astype(bool))
-        if fwl_buf is not None:
-            sc = np.clip(sc * fwl_buf, 1.0, 1e6)
-        return sc, df
+        res = _eb_cr2_scale(R_g, nu_g, ok_u8.astype(bool))
+        if fwl_buf is None:
+            return res
+        sc, df = res
+        return np.clip(sc * fwl_buf, 1.0, 1e6), df
 
     eta = LL[:, None] + X @ coef.T
     if off is not None:
@@ -1363,7 +1410,10 @@ def _cluster_cr2_eb(C_mat, LL, X, q, coef, E_vec, off, pc, wt, cluster, lib=None
         nu_cl = max(1.0, min(float(C_n - 1), (s1 * s1 / max(s2, 1e-300)) - 1.0)) if C_n > 2 else 1.0
         nu_g = np.full(G, nu_cl)
 
-    sc, df = _eb_cr2_scale(R_g, nu_g, ok_g)
+    res = _eb_cr2_scale(R_g, nu_g, ok_g)
+    if not fwl:
+        return res
+    sc, df = res
     if fwl and not isinstance(C_mat, _PairTable):
         fwl_sc = _fwl_replication_scale(LL, X, q, coef, E_vec, off, pc if pc_fwl is None else pc_fwl, wt, inv_cl, C_n)
         sc = np.clip(sc * fwl_sc, 1.0, 1e6)
@@ -1423,16 +1473,17 @@ def fit_node(C, LL, X, q=1, *, keep=None, off=None, pc=None, wt=None, sizes=True
         # Donor offsets: median residual of each donor, weighted by information at one donor variance for all genes (the one that makes them, or 4,096 of them, most likely), until steps are small
         # or no longer shrink. With a variance of its own, a gene that happens to be steady at the sizes assumed so far would weigh most, and keep them where they are.
         Q, alike, last = np.linalg.qr(X)[0], np.full(G, math.exp(rough[np.argmax(fits.look(rough, max(1, G // 4096)).sum(axis=0))])), np.inf
-        fits.fit(alike)
+        fits.fit(alike, tol=1e-3)
         for _ in range(50):
             m = fits.offsets(alike)
             m -= Q @ (Q.T @ m)
             LL += m
             fits.shift(m)
-            fits.fit(alike)
             step = np.max(np.abs(m), initial=0.0)
             if step < 1e-4 or step >= last:
+                fits.fit(alike, tol=1e-6)
                 break
+            fits.fit(alike, tol=max(1e-6, min(1e-3, 0.01 * step)))
             last = step
         fits.apart(alike, X, 0.01 * math.sqrt(alike[0]))
     A = fits.look(rough)
@@ -1496,28 +1547,26 @@ def fit_node(C, LL, X, q=1, *, keep=None, off=None, pc=None, wt=None, sizes=True
         F = np.linalg.inv(np.einsum("di,dg,dj->gij", X, w, X) + 1e-10 * np.eye(p))
         d = np.einsum("gij,gj->gi", F, np.einsum("di,dg->gi", X, w * (depth[:, at] if depth.ndim == 2 else depth[:, None])))[:, -q:]
         v = np.ascontiguousarray(v + (var * np.einsum("gi,gi->g", d, np.linalg.solve(F[:, -q:, -q:], d[:, :, None])[:, :, 0]) / 3.0)[:, None])
-    recycle = isinstance(fits, Fits) and cluster is None and pc is not None and not isinstance(C, _PairTable)
-    if not recycle:
+    terminal = fits if (isinstance(fits, Fits) and lib is not None and cluster is None) else None
+    if terminal is None:
         fits.close()
     post_w = np.exp(A - A.max(axis=1, keepdims=True)) * rho
     post_w /= np.maximum(post_w.sum(axis=1, keepdims=True), 1e-300)
     E_post = (post_w * np.exp(x)).sum(axis=1)
-    if recycle:
-        cal_counts, pc_at = fits, fits.final_rows(pc, at)
+    if terminal is not None:
+        cr2_scale, cr2_df = _cluster_cr2_eb(
+            C, LL, X, q, coef, E_post, off, pc, wt,
+            cluster, lib=lib, fwl=sizes, fits=terminal, order=at,
+        )
     else:
         pc_at = None if pc is None else (np.log1p(np.outer(pc[0], pc[1][at])) if isinstance(pc, tuple) else pc[:, at])
-        cal_counts = C if isinstance(C, _PairTable) else C.take(at).dense()
-    pc_fwl = None if (not recycle or pc is None) else ((pc[0], pc[1][at]) if isinstance(pc, tuple) else pc[:, at])
-    cr2_scale, cr2_df = _cluster_cr2_eb(
-        cal_counts, LL, X, q, coef, E_post,
-        None if off is None else off[:, at],
-        pc_at,
-        None if wt is None else wt[:, at],
-        cluster, lib=lib, pc_fwl=pc_fwl, fwl=sizes,
-    )
-    if recycle:
-        fits.close()
-        del pc_at
+        cr2_scale, cr2_df = _cluster_cr2_eb(
+            C if isinstance(C, _PairTable) else C.take(at).dense(), LL, X, q, coef, E_post,
+            None if off is None else off[:, at],
+            pc_at,
+            None if wt is None else wt[:, at],
+            cluster, lib=lib, fwl=sizes,
+        )
     v_cal = np.ascontiguousarray(v * cr2_scale[:, None])
     pi, ll = _effects(A, bt, v_cal, x, rho, s2, q, lib)
     ref_tail = noise_tail(q, ZFINE)
@@ -1577,19 +1626,21 @@ def noise_correlation(nodes, G, lib):
     return np.ascontiguousarray(C / np.outer(d, d))
 
 
-def _sum_own(rE, has, share, dims, corr, ident, T_obs, ndir, seed, lib):
+def _sum_own(rE, row, share, dims, corr, ident, T_obs, ndir, seed, lib):
     """Per-gene exact correlated multi-state null p-value P_0(sum_i E_i(Z_i) >= T_obs[g]) — zero cross-gene pooling!"""
-    G, N, Z = rE.shape
+    G, N = row.shape
+    Z = len(NOISE)
     R, q = len(RADII), int(dims[0])
     lsurv = np.ascontiguousarray(np.log([noise_tail(n, RADII) for n in range(1, int(dims.sum()) + 1)]))
     pos = np.minimum(np.interp(ZFINE, NOISE, np.arange(Z, dtype=np.float64)), Z - 1.000001)
     T_obs = np.ascontiguousarray(T_obs, dtype=np.float64)
     out = np.ones(G, dtype=np.float64)
-    if lib is not None and hasattr(lib, "law_sum_own_c"):
-        lib.law_sum_own_c(N, G, _ptr(dims), Z, R, ndir, _ptr(rE), _ptr(has), _ptr(share), _ptr(corr), _ptr(pos), len(pos), ZMAX, _ptr(RADII), _ptr(lsurv), _ptr(ident), seed, _ptr(T_obs), _ptr(out))
+    if lib is not None:
+        roots = (ctypes.c_void_p * N)(*(ctypes.cast(_ptr(a), ctypes.c_void_p) for a in rE))
+        lib.law_sum_indexed_c(N, G, _ptr(dims), Z, R, ndir, roots, _ptr(row), _ptr(share), _ptr(corr), _ptr(pos), len(pos), ZMAX, _ptr(RADII), _ptr(lsurv), _ptr(ident), seed, _ptr(T_obs), _ptr(out))
         return out
     for g in range(G):
-        on = np.flatnonzero(has[g])
+        on = np.flatnonzero(row[g] >= 0)
         n = on.size
         if n == 0:
             continue
@@ -1618,7 +1669,7 @@ def _sum_own(rE, has, share, dims, corr, ident, T_obs, ndir, seed, lib):
         zp = pos[i_x] + (x - i_x) * (pos[i_x + 1] - pos[i_x])
         zi = np.minimum(zp.astype(int), Z - 2)
         zf = zp - zi
-        re_g = rE[g, on]  # (n, Z)
+        re_g = np.stack([rE[i][row[g, i]] for i in on])  # (n, Z)
         vals = re_g[np.arange(n)[None, :, None], zi] + zf * (re_g[np.arange(n)[None, :, None], zi + 1] - re_g[np.arange(n)[None, :, None], zi])
         s = np.sum(vals * vals, axis=1)  # (ndir, R)
         tg = float(T_obs[g])
@@ -1659,17 +1710,22 @@ def summed_pvalues(nodes, G, *, directions=64, seed=0, backend="auto"):
     if multi.size:
         place = np.zeros(G, dtype=np.int64)
         place[multi] = np.arange(multi.size)
-        rE = np.zeros((multi.size, N, Z), dtype=np.float32)
+        # Each gene asks only the states that measured it. Keep local row
+        # numbers; the root-evidence tables already belong to those states.
+        row = np.full((multi.size, N), -1, dtype=np.int64)
+        rE = []
         for i, n in enumerate(nodes):
             ix = n["genes"]
-            m_ix = ix[cnt[ix] >= 2]
-            if m_ix.size:
-                pos_in_n = np.searchsorted(ix, m_ix) if np.all(ix[:-1] <= ix[1:]) else np.nonzero(np.isin(ix, m_ix))[0]
-                rE[place[m_ix], i] = n["rE"][pos_in_n]
-        has_m, share_m, t_m = (np.ascontiguousarray(a[multi]) for a in (has, share, T))
+            table = np.require(n["rE"], dtype=np.float32, requirements=["C", "A"])
+            if table.shape != (len(ix), Z):
+                raise ValueError("Root evidence needs one grid per gene.")
+            rE.append(table)
+            local = np.flatnonzero(cnt[ix] >= 2)
+            row[place[ix[local]], i] = local
+        share_m, t_m = (np.ascontiguousarray(a[multi]) for a in (share, T))
         sz_m = np.log(np.maximum(size[multi], 1e-300))
         ident = np.round((sz_m - np.median(sz_m)) * 1e6).astype(np.int64)
-        p[multi] = _sum_own(rE, has_m, share_m, dims, noise_correlation(nodes, G, _lib(backend)), ident, t_m, directions, seed, _lib(backend))
+        p[multi] = _sum_own(rE, row, share_m, dims, noise_correlation(nodes, G, _lib(backend)), ident, t_m, directions, seed, _lib(backend))
     return T, p
 
 def standard_average(nodes, share, D, G, lib):

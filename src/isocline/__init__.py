@@ -2,5 +2,5 @@
 from .api import bulk, de, IsoclineResult
 from ._meta import meta_de, MetaResult
 
-__version__ = "1.2.0"
+__version__ = "1.3.0"
 __all__ = ["bulk", "de", "meta_de", "IsoclineResult", "MetaResult", "__version__"]

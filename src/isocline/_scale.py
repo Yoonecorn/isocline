@@ -99,16 +99,18 @@ def _row_umi_step_1d(z: np.ndarray) -> float:
 
 
 def _csr_counts(blk_csr, new_data):
-    # Conversion preserves every entry. Share the largest structural
-    # buffer read-only; only when already canonical, so no later sorting
-    # or deduplication can write through to caller-owned storage.
-    indices = blk_csr.indices[:blk_csr.nnz]
+    # Conversion preserves every entry. Never mutate caller-owned writeable flags;
+    # share indices zero-copy when already canonical (read-only by contract inside Isocline),
+    # and copy only when non-canonical so later sorting/dedup cannot touch caller storage.
     if blk_csr.has_canonical_format:
-        indices.flags.writeable = False
+        indices = blk_csr.indices[:blk_csr.nnz]
     else:
-        indices = indices.copy()
-    return sp.csr_matrix((new_data, indices, blk_csr.indptr.copy()), shape=blk_csr.shape, copy=False)
-
+        indices = blk_csr.indices[:blk_csr.nnz].copy()
+    indptr = np.array(blk_csr.indptr, copy=True)
+    out = sp.csr_matrix((new_data, indices, indptr), shape=blk_csr.shape, copy=False)
+    out._has_canonical_format = bool(blk_csr.has_canonical_format)
+    out._has_sorted_indices = bool(blk_csr.has_sorted_indices)
+    return out
 
 def _invert_csr_chunk_umi(blk_csr: sp.csr_matrix, is_logged: bool, steps=None, *, native=True) -> sp.csr_matrix:
     """Invert a single CSR row chunk of log1p- or library-normalized UMI counts back to float32 integer UMI counts."""

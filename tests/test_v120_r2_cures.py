@@ -149,6 +149,8 @@ def test_v120_r2_b4_hostile_pbx_all_6_cases_and_zero_dep_bulk(tmp_path, monkeypa
 
     # (e) Zero-dep `isocline.bulk("tiny.pbx", None, ...)` with `anndata` completely blocked!
     from test_v120_pbx import _write_pbx
+    def _shuffle(a, w):
+        return a.reshape(-1, w).T.tobytes()
     rg = np.random.default_rng(202604)
     D, G = 8, 60
     Y = rg.poisson(120.0 * np.exp(rg.normal(0.0, 0.2, (D, G)))).astype(np.float32)
@@ -211,13 +213,30 @@ def test_v120_r2_pbx_header_int32_shape_and_panbiota_atlas_open(tmp_path, monkey
         with pytest.raises(PbxError, match="out of int32 range|byte size"):
             _decode_array(b"\x00" * max(nb, 16), {"name": "bad", "dtype": "f32", "shape": bad_sh, "at": 0, "bytes": nb})
 
-    # 2. Hostile PBX header n_genes = 0x80000005 -> clean PbxError on PbxReader.__init__!
-    bad_f = tmp_path / "huge_hdr.pbx"
-    raw_hdr = struct.pack("<8sHHHHIIIIIQQQ", MAGIC, VERSION, 64, 0, 2, 0x80000005, 64, 0, 0, 0, 64, 64, 64)
-    crc = zlib.crc32(raw_hdr) & 0xFFFFFFFF
-    bad_f.write_bytes(raw_hdr + struct.pack("<I", crc))
-    with pytest.raises(PbxError, match="out of int32 range"):
-        PbxReader(bad_f)
+    # 2. Hostile PBX header n_cells / n_genes = 0x80000005 (true HEADER struct + CRC!) -> clean PbxError!
+    for nm_f, nc, ng in (("huge_cells.pbx", 0x80000005, 2), ("huge_genes.pbx", 2, 0x80000005)):
+        bad_f = tmp_path / nm_f
+        raw_hdr = HEADER.pack(MAGIC, VERSION, 0, 0, nc, ng, 0, 0, 0, 0, 0, 64, 0, 0)
+        crc = zlib.crc32(raw_hdr[:60]) & 0xFFFFFFFF
+        bad_f.write_bytes(raw_hdr[:60] + struct.pack("<I", crc))
+        with pytest.raises(PbxError, match="out of int32 range"):
+            PbxReader(bad_f)
+
+    # 2b. width=2 uint16 gap wraparound with max_index=None or >65536 -> clean PbxError!
+    lut = np.arange(256, dtype=np.float32)
+    sizes_b = struct.pack("<I", 2)
+    gaps_b  = struct.pack("<HH", 5, 0xFFFF)
+    vals_b  = bytes([1, 1])
+    _sh = lambda a, w: a.reshape(-1, w).T.tobytes()
+    raw_w2 = _sh(np.frombuffer(sizes_b, np.uint8), 4) + _sh(np.frombuffer(gaps_b, np.uint8), 2) + vals_b
+    for lim_arg in (None, 100000):
+        with pytest.raises(PbxError, match="wraparound|out of bounds"):
+            _decode_shard(raw_w2, 1, 2, 2, lut, max_index=lim_arg)
+
+    # 2c. Negative shard values=[-5] -> clean PbxError (never raw ValueError)!
+    neg_tab = {"start": [0, 2], "offset": [0], "size": [10], "crc": [0], "raw": [10], "values": [-5], "index_width": 2, "codec": 0}
+    with pytest.raises(PbxError, match="Negative PBX"):
+        PbxReader._validate_shard_table(neg_tab, 2, "cell")
 
     # 3. Mocked panbiota_atlas.PbxFile whose __init__ rejects str paths (requires .open() or falls back to PbxReader!)
     good_f = tmp_path / "ok.pbx"

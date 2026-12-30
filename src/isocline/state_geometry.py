@@ -693,13 +693,19 @@ def _cut(Z, axes, store, rows, size, donor, lib):
         return None
     mean, A, F = _axes(Z, rows, lib)
     both, found, score = _Cells(*store.near(rows), size, lib), [], []
-    halves = [(both.part(i), np.ascontiguousarray(F[i::2]), np.ascontiguousarray(d[i::2])) for i in (0, 1)]
-    for (cells, X, dx), (others, Y, dy) in (halves, halves[::-1]):  # what one half shows, judged on the other
+    halves = [(both.part(i), F[i::2], np.ascontiguousarray(d[i::2])) for i in (0, 1)]
+    half = np.empty(halves[0][1].shape, dtype=F.dtype)
+    half[:] = halves[0][1]
+    for (cells, here, dx), (others, there, dy) in (halves, halves[::-1]):
+        X = half[:len(here)]
         V, G = _search(X, dx, D, lib)
         k = len(V)
+        up = X @ V.T > G[:, 1] if k else None
+        Y = half[:len(there)]
+        Y[:] = there
         if k == 0:
             continue
-        W, Q = _refine(cells, dx, D, X @ V.T > G[:, 1], ROUNDS, lib)
+        W, Q = _refine(cells, dx, D, up, ROUNDS, lib)
         W, G = np.column_stack([np.zeros((store.shape[1], k)) if axes is None else axes @ (A @ V.T), W]), np.vstack([G, Q])
         x, reach = others.place(W, reach=True)
         x[:, :k] = Y @ V.T

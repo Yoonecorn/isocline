@@ -1,6 +1,7 @@
 """Native kernels: shipped with the wheel or compiled once and cached; every one has a NumPy counterpart."""
 from __future__ import annotations
 import contextlib
+from contextlib import contextmanager
 import ctypes
 import threading
 import glob
@@ -157,6 +158,8 @@ def _configure_c_abi(lib):
         lib.umi_rows_c.restype = None
     if hasattr(lib, "pql_workers_c"):
         lib.pql_workers_c.argtypes, lib.pql_workers_c.restype = [], ctypes.c_int
+    if hasattr(lib, "law_set_threads_c"):
+        lib.law_set_threads_c.argtypes, lib.law_set_threads_c.restype = [ctypes.c_int], ctypes.c_int
     if hasattr(lib, "law_open_c"):
         from .evidence import configure
         configure(lib)
@@ -741,3 +744,29 @@ def csr_pgf_integral_indexed_cpp(
             *args, first, b_out.ctypes.data_as(ctypes.POINTER(ctypes.c_double)), a_out.ctypes.data_as(ctypes.POINTER(ctypes.c_double)), which
         )
     return True
+
+
+@contextmanager
+def scoped_threads(n_threads: int | None):
+    """Temporarily set native worker threads (restoring prior setting cleanly on exit)."""
+    if getattr(_NUMPY_ONLY, "active", False):
+        yield
+        return
+    if n_threads is None:
+        lib = _load_cpp_lib()
+        if lib is not None and hasattr(lib, "pql_workers_c"):
+            lib.pql_workers_c()  # sync Linux affinity/cgroup quota default
+        yield
+        return
+    if isinstance(n_threads, bool) or not isinstance(n_threads, (int, np.integer)) or int(n_threads) < 1:
+        raise ValueError(f"n_threads must be a positive integer or None, got {n_threads!r}.")
+    n = int(n_threads)
+    lib = _load_cpp_lib()
+    if lib is None or not hasattr(lib, "law_set_threads_c"):
+        yield
+        return
+    prev = int(lib.law_set_threads_c(n))
+    try:
+        yield
+    finally:
+        lib.law_set_threads_c(prev)

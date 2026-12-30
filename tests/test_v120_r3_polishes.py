@@ -76,3 +76,19 @@ def test_v120_p7_p8_hold_simd_exact_numpy_parity():
         tn = isocline.bulk(C, meta, form, "c[T.dis]", backend="numpy").table
         assert float(np.nanmax(np.abs(tc["log2fc"].values - tn["log2fc"].values))) < 1e-4
         assert float(np.nanmax(np.abs(tc["pval"].values - tn["pval"].values))) < 1e-4
+
+
+def test_v130_q32_contrast_no_shift_ub():
+    """Guard dc >= 32 in _core_cpp.cpp (std::ldexp(0.5 / n, -2 * dc) avoids 1ULL << 64 UB)."""
+    rg = np.random.default_rng(13032)
+    q = 32
+    D = 66
+    G = 40
+    grp = np.repeat(np.arange(q + 1), 2)[:D]
+    meta = pd.DataFrame({"g": pd.Categorical([f"L{i}" for i in grp], [f"L{i}" for i in range(q + 1)])})
+    Y = rg.poisson(80.0 * np.exp(rg.normal(0.0, 0.2, (D, G)))).astype(float)
+    Y[grp < 10, :5] *= 4.0
+    terms = [f"g[T.L{i}]" for i in range(1, q + 1)]
+    res = isocline.bulk(Y, meta, "~ g", terms, backend="cpp").table
+    assert np.all(np.isfinite(res["pval"].values))
+    assert float(res["pval"].values[:5].max()) < 0.05

@@ -211,12 +211,22 @@ def _has_zstd() -> bool:
         return False
 
 
+# RFC 1951 exact theoretical maximum deflate compression ratio: 258 bytes / 2 bits = 1032x.
+_RFC1951_MAX_RATIO = 1032
+
+
 def _decompress(data: bytes, codec: int, raw_size: int) -> bytes:
     if raw_size < 0:
         raise PbxError(f"Negative PBX raw_size {raw_size}")
     if codec == CODEC_NONE:
+        if raw_size != len(data):
+            raise PbxError(f"Uncompressed PBX block raw_size {raw_size} != packed size {len(data)}")
         out = bytes(data)
     elif codec == CODEC_DEFLATE:
+        if raw_size > _RFC1951_MAX_RATIO * len(data):
+            raise PbxError(
+                f"PBX deflate raw_size {raw_size} exceeds RFC-1951 1032x physical limit for {len(data)}-byte payload"
+            )
         try:
             dobj = zlib.decompressobj(-15)
             out = dobj.decompress(data, raw_size + 1)
@@ -311,7 +321,7 @@ def _decode_shard(
     gaps = _unshuffle(b[p:q], dt) if nnz else np.empty(0, dtype=dt)
     index = np.cumsum(gaps, dtype=dt)
     if index.size:
-        limit = 0x7FFFFFFF if max_index is None else min(int(max_index), 0x7FFFFFFF)
+        limit = min(0x7FFFFFFF if max_index is None else min(int(max_index), 0x7FFFFFFF), 1 << (8 * width))
         if int(index.max()) >= limit:
             raise PbxError(f'PBX shard index out of bounds: max={int(index.max())} >= limit={limit}')
         if rows > 0:
@@ -513,7 +523,26 @@ class PbxReader:
         width = int(t["index_width"])
         if width not in (2, 4):
             raise PbxError(f"Unsupported PBX {label} index_width {width}")
-        return starts, width, int(t["codec"])
+        codec = int(t["codec"])
+        for i in range(n_sh):
+            off_i = int(t["offset"][i])
+            sz_i  = int(t["size"][i])
+            raw_i = int(t["raw"][i])
+            nnz_i = int(t["values"][i])
+            rows_i = starts[i + 1] - starts[i]
+            if off_i < 0 or sz_i < 0 or raw_i < 0 or nnz_i < 0:
+                raise PbxError(f"Negative PBX {label} shard {i} header field")
+            if codec == CODEC_NONE and raw_i != sz_i:
+                raise PbxError(f"Uncompressed PBX {label} shard {i} raw_size {raw_i} != packed size {sz_i}")
+            if codec == CODEC_DEFLATE and raw_i > _RFC1951_MAX_RATIO * sz_i:
+                raise PbxError(
+                    f"PBX {label} shard {i} raw_size {raw_i} exceeds RFC-1951 1032x physical limit for {sz_i}-byte payload"
+                )
+            if 4 * rows_i + nnz_i * (width + 1) > raw_i:
+                raise PbxError(
+                    f"PBX {label} shard {i} declared nnz={nnz_i} (rows={rows_i}, width={width}) impossible for raw_size={raw_i}"
+                )
+        return starts, width, codec
 
     def iter_cell_chunks(self) -> Iterator[tuple[int, int, np.ndarray, np.ndarray, np.ndarray]]:
         c = self.directory.get("counts")
@@ -545,6 +574,7 @@ class PbxReader:
             and (int(t_cells["codec"]) != CODEC_ZSTD or _has_zstd())
         )
         if can_use_cells:
+            self._validate_shard_table(t_cells, self.n_cells, "cell")
             total_nnz = int(sum(int(v) for v in t_cells["values"]))
             indptr = np.empty(self.n_cells + 1, dtype=np.int64)
             indptr[0] = 0
@@ -760,6 +790,12 @@ def _concat_pbx_parts(parts: list[Any], *, as_table: bool = False):
         var_out = parts[0].var.copy()
         var_out.index = pd.Index(common_genes, name="gene_name")
     else:
+        # Guard against ambiguous duplicate gene_ids / gene_names across differing panels (TD-370)
+        for fi, gl in enumerate(gene_lists):
+            if len(set(gl)) < len(gl):
+                seen_g: set[str] = set()
+                dups_g = [g for g in gl if (g in seen_g or seen_g.add(g))]
+                raise PbxError(f"Duplicate gene identifiers in .pbx source #{fi}: {dups_g[:5]}; deduplicate gene IDs before aligning differing panels.")
         # Deterministic common gene intersection in first-file gene order
         common_set = set(gene_lists[0])
         for gl in gene_lists[1:]:
@@ -869,3 +905,6 @@ def load_pbx_matrix(source: Any) -> tuple[sparse.csr_matrix, pd.DataFrame, list[
             raise ValueError("Empty list of .pbx sources provided.")
         tbl = _read_one_pbx_table(source[0]) if len(source) == 1 else _concat_pbx_parts([_read_one_pbx_table(s) for s in source], as_table=True)
     return sparse.csr_matrix(tbl.X), tbl.obs.copy(), [str(g) for g in tbl.var_names]
+
+
+read_pbx = load_pbx_as_anndata

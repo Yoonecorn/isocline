@@ -194,12 +194,15 @@ def _sparse_pages(source, ptr, span, workers):
             yield canonicalize_sparse_checked(a)
 
 
-def _has_disk_headroom(nnz: int, is_csc: bool, itemsize: int) -> bool:
-    """Require >= 2x conservative temporary spill headroom before creating RowWindows."""
+def _has_disk_headroom(nnz: int, is_csc: bool, itemsize: int, temp_dir=None) -> bool:
+    """Require writable temp directory with >= 2x conservative spill headroom before creating RowWindows."""
+    target = os.fspath(temp_dir) if temp_dir is not None else tempfile.gettempdir()
+    if not os.path.isdir(target) or not os.access(target, os.W_OK | os.X_OK):
+        return False
     try:
-        free = shutil.disk_usage(tempfile.gettempdir()).free
+        free = shutil.disk_usage(target).free
     except OSError:
-        return True
+        return False
     # CSR writes ~3 B/nnz for UMI counts (up to itemsize+4 B/nnz worst case); CSC uses two files.
     per_nnz = (itemsize + 12) if is_csc else max(4, itemsize + 2)
     est = int(nnz) * int(per_nnz) + (64 << 20)
@@ -276,7 +279,7 @@ class RowWindows:
 
     ndim = 2
 
-    def __init__(self, source, size, lib, major, *, skip_fast=False):
+    def __init__(self, source, size, lib, major, *, skip_fast=False, temp_dir=None):
         self.source = source
         self.shape, self.dtype = source.shape, np.dtype(source.dtype)
         n, g = self.shape
@@ -290,7 +293,8 @@ class RowWindows:
         ):
             raise ValueError("inconsistent sparse matrix dimensions")
         nnz_total = int(major[-1])
-        if not _has_disk_headroom(nnz_total, source.format != "csr", self.dtype.itemsize):
+        self._temp_dir = os.fspath(temp_dir) if temp_dir is not None else None
+        if not _has_disk_headroom(nnz_total, source.format != "csr", self.dtype.itemsize, temp_dir=self._temp_dir):
             raise OSError("insufficient temporary disk headroom for RowWindows spill")
         self.lib = lib
         self.short = g <= 1 + np.iinfo(np.uint16).max
@@ -305,7 +309,7 @@ class RowWindows:
         self._tested = self._unit = 0
         self._lengths = []
         # The file lives with the row store, across all sparse passes in one fit.
-        self._file = tempfile.TemporaryFile(mode="w+b")  # noqa: SIM115
+        self._file = tempfile.TemporaryFile(mode="w+b", dir=self._temp_dir)  # noqa: SIM115
         self._finalizer = weakref.finalize(self, self._file.close)
         self._last, self._cache = None, None
         self._used_fast_csr = False
@@ -505,7 +509,7 @@ class RowWindows:
         degree = np.zeros(n, np.int64)
         parts = [[] for _ in range(0, n, self.span)]
         store_dtype = np.int64 if np.issubdtype(self.dtype, np.integer) else self.dtype
-        with tempfile.TemporaryFile(mode="w+b") as f:
+        with tempfile.TemporaryFile(mode="w+b", dir=getattr(self, "_temp_dir", None)) as f:
             lo = 0
             while lo < g:
                 limit = np.searchsorted(major, int(major[lo]) + _PAGE, side="right") - 1
@@ -1146,7 +1150,7 @@ class _ResidentRows(RowWindows):
         self._last = None
 
 
-def row_windows(Y, chunk_size, native=True):
+def row_windows(Y, chunk_size, native=True, temp_dir=None):
     if not native or sp.issparse(Y) or getattr(Y, "format", None) not in ("csr", "csc"):
         return Y
     from ._backends import _load_cpp_lib
@@ -1174,7 +1178,9 @@ def row_windows(Y, chunk_size, native=True):
             fast = None
         if isinstance(fast, _ResidentRows):
             return fast
-        return RowWindows(Y, chunk_size, lib, major, skip_fast=(fast == "overflow"))
+        if not _has_disk_headroom(int(major[-1]), Y.format != "csr", np.dtype(Y.dtype).itemsize, temp_dir=temp_dir):
+            return Y  # Automatic zero-spill direct chunked HDF5 streaming fallback!
+        return RowWindows(Y, chunk_size, lib, major, skip_fast=(fast == "overflow"), temp_dir=temp_dir)
     except (AttributeError, TypeError, OSError, RuntimeError, ValueError):
         # A nonstandard sparse codec, unallocated/corrupt layout, changed dtype, or no local spill space:
         # the ordinary AnnData iterator remains the source of truth.

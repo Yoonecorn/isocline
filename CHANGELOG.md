@@ -1,5 +1,21 @@
 # Changelog
 
+## [1.3.0] - 2026-12-29
+
+### Added
+- **Signed directional meta-analysis & direct `IsoclineResult` combination (`isocline.meta_de`):** `isocline.meta_de([res1, res2])` and `isocline.meta_de({"a": res1, "b": res2})` now combine already-fitted `IsoclineResult` objects directly (in addition to `dict[str, AnnData]`), automatically match identical gene symbols when `links=None` (keeping explicit `links={}` private and explicit cross-species `links=` intact), and report signed Stouffer combined `stat`/`pval`/`padj`, inverse-variance fixed effects (`log2fc`, `se`), DerSimonian-Laird random effects (`log2fc_re`, `se_re`, `pval_re`, `padj_re`), Cochran's `Q`, `I2`, `tau2`, directional `concordant`, `n_studies`, and signed directional 2-study partial conjunction (`pval_two_studies`), preventing opposite-sign studies from passing replication.
+- **Practitioner output columns & downstream ecosystem helpers (`IsoclineResult`):** Adds unclamped signed normal/chi-square `stat` directly from exact log-tail / evidence / Wald continuation (eliminating `+/-37.0658` tie saturation for `p < 1e-300` in preranked GSEA), DESeq2/limma-compatible abundance summaries (`baseMean`, `AveExpr`, `pct_expressed`, `n_donors_detected`), per-stratum `stratum_padj` and `stratum_se`, `.to_long_df()` for `decoupler`/`fgsea`/`muscat`, and HDF5-safe `.to_anndata(adata, key_added="isocline")` (`write_h5ad` round-trip verified).
+- **Scoped thread control, Linux CPU-quota detection & persistent `std::thread` pool:** Adds optional `n_threads=` on `isocline.de()`, `isocline.bulk()`, and `isocline.meta_de()` with scoped restore; respects Linux `sched_getaffinity` and cgroup v1/v2 CPU quotas automatically; and replaces per-call `std::thread` creation on non-OpenMP builds (macOS / clang) with a lightweight C++17 persistent worker pool.
+- **Zero-spill backed HDF5 fallback & input ergonomics:** Adds `temp_dir=` to `isocline.de()` with automatic zero-spill direct chunked HDF5 streaming when `$TMPDIR`/`temp_dir` is read-only or lacks `2x` disk headroom (`0` bytes spilled, exact parity); supports `layer="raw"` (`adata.raw.X` aligned to `var_names`) in `de()` and `layer=` in `meta_de()` with actionable hints on negative scaled matrices and transposed bulk `genes x samples` inputs; and parses Patsy design formulas via Python `ast` instead of raw regex so reference-level string literals never collide with unrelated `obs` columns.
+- **RFC-1951 `.pbx` streaming & `read_pbx` alias:** Adds `read_pbx` alias in `isocline._pbx` alongside strict bounded RFC-1951 deflate decoding and a 50k-cell `.pbx` decode speed and parity regression guard (`SRR37077292.pbx` loads in `0.81 s`).
+
+### Fixed
+- **Zero caller `AnnData` mutation (`src/isocline/_scale.py`):** `_csr_counts()` no longer sets `indices.flags.writeable = False` on caller-owned `adata.X.indices`, keeping caller matrices writable (`sort_indices()` and `sum_duplicates()` succeed after `isocline.de()`).
+- **Exact `law_locate` period-2 limit-cycle cure & non-Zeno bracket update:** Amplitude-aware step-cap halving in `law::locate` / `_FitsNumpy._locate` breaks `+2.5/-2.5` sign-flipping limit cycles without damping converging overshoots, and one-step secant bracket clamping in `law::corrected` cuts redundant `law_table_c` range retries by `2.09x` on 2M-cell cohorts (`Pancreas 28` mean false positives drop `0.214 -> 0.143`; `24-draw Bulk Bank` improves to `0.5842 AUPRC / 0.4790 AUCC@500` (`17/24` AUCC@500 and `13/24` AUPRC wins vs `limma-voom`)).
+
+### Performance & Memory
+- **Algorithmic Newton & `law_table_c` speedups (`M1b + M2 + M4 + R1` + `K1..K4` SIMD):** Reuses `law_look_c(every=1)` pilot locations in `law_table_c`, applies Eisenstat-Walker forcing in intermediate donor-offset steps (final step exact `tol=1e-6`), removes `eta` buffer writes and register spills in `Lanes::newton`, and vectorizes `law_final_cr2_c` exponentials (`1.77x-1.90x` faster on `law_final_cr2_c`, cutting 16-vCPU `500k x 25k x 500d (p=8)` by `-37.5 s` (`149.3 -> 111.8 s`) and `2.0M x 25k x 500d (p=8)` by `-19.6 s` (`125.2 -> 105.5 s`) at flat/lower peak RSS).
+
 ## [1.2.0] - 2026-12-29
 
 ### Added

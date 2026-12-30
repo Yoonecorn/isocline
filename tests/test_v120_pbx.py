@@ -413,3 +413,166 @@ def test_v120_pbx_td354_contract_rules(tmp_path):
     assert am.n_obs == int(mask.sum()) and am.n_vars == G
     assert (am.obs["acc"] == "SRR_TEST").all() and (am.obs["study_id"] == "PRJ_TEST").all()
     np.testing.assert_allclose(am.X.toarray(), X[mask].toarray(), rtol=0, atol=1e-6)
+
+
+def test_v130_pbx_t425_fractional_em_sample_ids_and_td370_dup_genes(tmp_path):
+    """T-425 fractional-EM counts (frac_nonint ~ 0.9999), sample_ids donor guard, & TD-370 duplicate gene_ids."""
+    import warnings
+    from isocline._pbx import PbxError, load_pbx_matrix
+
+    # (a) Fractional-EM `.pbx` (99.99% non-integer values from 1e-12 up to ~600, matching STARsolo/salmon EM!)
+    rng = np.random.default_rng(42501)
+    N, G, D = 240, 80, 8
+    raw = rng.gamma(shape=1.4, scale=8.0, size=(N, G)).astype(np.float32)
+    mask = rng.random((N, G)) < 0.55
+    raw = np.where(mask, raw, 0.0).astype(np.float32)
+    raw[0, 0] = np.float32(1e-12)
+    raw[1, 0] = np.float32(512.37)
+    X_em = sparse.csr_matrix(raw)
+    assert float(np.mean(np.abs(X_em.data - np.rint(X_em.data)) > 1e-4)) > 0.99
+
+    donors = [f"S{i % D}" for i in range(N)]
+    conds = ["ctrl" if (i % D) < (D // 2) else "trt" for i in range(N)]
+    genes = [f"ENSG{g:06d}" for g in range(G)]
+    p_em = tmp_path / "em_frac.pbx"
+    _write_pbx(p_em, X_em, genes, {"sample_ids": donors, "cond": conds})
+
+    with warnings.catch_warnings(record=True) as wlog:
+        warnings.simplefilter("always")
+        X_loaded, obs_loaded, g_loaded = load_pbx_matrix(p_em)
+        # Verify exact bit-for-bit preservation of fractional EM counts (ZERO floor/int truncation!)
+        np.testing.assert_array_equal(X_loaded.toarray(), X_em.toarray())
+        res_de = isocline.de(p_em, "sample_ids", "~ cond", "cond[T.trt]")
+        assert len(res_de.table) == G
+        assert np.isfinite(res_de.table["pval"]).all()
+        # Pseudobulk fractional EM through `isocline.bulk()` directly on `.pbx`!
+        pb_em = np.vstack([np.asarray(X_loaded[obs_loaded["sample_ids"].to_numpy() == f"S{d}"].sum(axis=0)).ravel() for d in range(D)])
+        p_bulk = tmp_path / "em_bulk.pbx"
+        _write_pbx(p_bulk, sparse.csr_matrix(pb_em.astype(np.float32)), genes, {"cond": ["ctrl"] * (D // 2) + ["trt"] * (D // 2)})
+        res_bk = isocline.bulk(p_bulk, None, "~ cond", "cond[T.trt]")
+        assert len(res_bk.table) == G
+        assert np.isfinite(res_bk.table["pval"]).all()
+    # Zero false log1p-recovery warnings on true linear-scale fractional EM counts!
+    assert not any("log" in str(w.message).lower() for w in wlog), [str(w.message) for w in wlog]
+
+    # (b) `sample_ids` single-donor `.pbx` must raise clean ValueError (cannot run DE on 1 donor),
+    #     while multi-`.pbx` across multiple `sample_ids` succeeds cleanly!
+    p_1d = tmp_path / "one_sample.pbx"
+    _write_pbx(p_1d, X_em[:30], genes, {"sample_ids": ["S0"] * 30, "cond": ["ctrl"] * 30})
+    with pytest.raises(ValueError):
+        isocline.de(p_1d, "sample_ids", "~ cond", "cond[T.trt]")
+
+    multi_ps = []
+    for d in range(6):
+        pd_f = tmp_path / f"sample_{d}.pbx"
+        sub = X_em[d * 30 : (d + 1) * 30]
+        _write_pbx(pd_f, sub, genes, {"sample_ids": [f"S{d}"] * 30, "cond": ["ctrl" if d < 3 else "trt"] * 30})
+        multi_ps.append(pd_f)
+    res_m = isocline.de(multi_ps, "sample_ids", "~ cond", "cond[T.trt]")
+    assert len(res_m.table) == G and np.isfinite(res_m.table["pval"]).all()
+
+    # (c) TD-370 duplicate `gene_ids`: single-file disambiguates cleanly; differing-panel multi-`.pbx` raises clean PbxError!
+    dup_genes = ["G0", "G0"] + [f"G{i}" for i in range(2, G)]
+    p_dup1 = tmp_path / "dup_panel1.pbx"
+    p_dup2 = tmp_path / "dup_panel2.pbx"
+    _write_pbx(p_dup1, X_em, dup_genes, {"sample_ids": donors, "cond": conds})
+    _write_pbx(p_dup2, X_em[:, :-2], dup_genes[:-2], {"sample_ids": donors, "cond": conds})
+    with warnings.catch_warnings(record=True):
+        warnings.simplefilter("always")
+        res_dup = isocline.de(p_dup1, "sample_ids", "~ cond", "cond[T.trt]")
+        assert len(res_dup.table) == G and np.isfinite(res_dup.table["pval"]).all()
+    with pytest.raises(PbxError, match="Duplicate gene identifiers"):
+        isocline.de([p_dup1, p_dup2], "sample_ids", "~ cond", "cond[T.trt]")
+
+
+def test_v130_pbx_rfc1951_and_nnz_prealloc_dos_guards(tmp_path):
+    """#128 pre-allocation DoS guards: reject impossible raw_size (>1032x deflate) and impossible nnz before allocation."""
+    import json, struct, zlib
+    from isocline._pbx import CODEC_DEFLATE, CODEC_NONE, PbxError, PbxReader, _decompress
+
+    # 1. Direct _decompress RFC-1951 1032x physical limit rejects 100 GiB declared raw_size on tiny payload with PbxError (never MemoryError!)
+    tiny_comp = zlib.compressobj(level=1, wbits=-15)
+    tiny_blob = tiny_comp.compress(b"A" * 64) + tiny_comp.flush()
+    with pytest.raises(PbxError, match="1032x"):
+        _decompress(tiny_blob, CODEC_DEFLATE, 100 * (1 << 30))
+    with pytest.raises(PbxError, match="Uncompressed"):
+        _decompress(b"abcd", CODEC_NONE, 100 * (1 << 30))
+
+    # 2. Crafted .pbx directory declaring nnz_i = 10**11 (800 GB pre-alloc!) inside a 200-byte file must raise PbxError BEFORE np.empty!
+    def _write_crafted(path, *, raw_i, nnz_i, codec=CODEC_DEFLATE):
+        from isocline._pbx import HEADER, HEADER_LENGTH, MAGIC, VERSION
+        payload = tiny_blob if codec == CODEC_DEFLATE else b"A" * 64
+        directory = {
+            "counts": {
+                "dictionary": "",
+                "cells": {
+                    "start": [0, 4],
+                    "offset": [0],
+                    "size": [len(payload)],
+                    "crc": [zlib.crc32(payload) & 0xFFFFFFFF],
+                    "raw": [raw_i],
+                    "values": [nnz_i],
+                    "index_width": 2,
+                    "codec": codec,
+                }
+            },
+            "blocks": [],
+        }
+        dir_raw = json.dumps(directory).encode("utf-8")
+        c = zlib.compressobj(level=1, wbits=-15)
+        dir_comp = c.compress(dir_raw) + c.flush()
+        hdr_body = struct.pack(
+            HEADER.format[:-1],
+            MAGIC, VERSION, HEADER_LENGTH, 0, 4, 10,
+            HEADER_LENGTH, len(dir_comp), len(dir_raw),
+            zlib.crc32(dir_comp) & 0xFFFFFFFF,
+            HEADER_LENGTH + len(dir_comp),
+            0, 0,
+        )
+        hdr = hdr_body + struct.pack("<I", zlib.crc32(hdr_body) & 0xFFFFFFFF)
+        path.write_bytes(hdr + dir_comp + payload)
+
+    p_nnz = tmp_path / "craft_nnz.pbx"
+    _write_crafted(p_nnz, raw_i=64, nnz_i=10**11)
+    with PbxReader(p_nnz) as r:
+        with pytest.raises(PbxError, match="impossible for raw_size"):
+            r.read_counts_csr()
+
+    p_raw = tmp_path / "craft_raw.pbx"
+    _write_crafted(p_raw, raw_i=10**12, nnz_i=10**11)
+    with PbxReader(p_raw) as r:
+        with pytest.raises(PbxError, match="1032x"):
+            r.read_counts_csr()
+
+
+def test_v130_pbx_t450_50k_cell_barcode_and_csr_decode_speed_and_parity(tmp_path):
+    """T-450 guard: 50,000-cell .pbx decodes barcodes + CSR counts + obs/var in << 5s with 0-diff parity."""
+    import time
+    from isocline import _pbx
+    rng = np.random.default_rng(450)
+    n_cells, n_genes, nnz_per_cell = 50_000, 256, 8
+    indptr = np.arange(0, (n_cells + 1) * nnz_per_cell, nnz_per_cell, dtype=np.int64)
+    cols = np.concatenate([np.sort(rng.choice(n_genes, size=nnz_per_cell, replace=False)) for _ in range(50)])
+    indices = np.tile(cols, n_cells // 50).astype(np.int32)
+    data = rng.integers(1, 9, size=n_cells * nnz_per_cell).astype(np.float32)
+    X = sparse.csr_matrix((data, indices, indptr), shape=(n_cells, n_genes))
+    barcodes = [f"CELL_{i:06d}-1" for i in range(n_cells)]
+    obs_dict = {
+        "donor": [f"D{i % 10}" for i in range(n_cells)],
+        "arm": ["case" if (i % 10) >= 5 else "ctrl" for i in range(n_cells)],
+    }
+    p = tmp_path / "fast_50k.pbx"
+    _write_pbx(p, X, [f"G{j}" for j in range(n_genes)], obs_dict, barcodes=barcodes)
+
+    t0 = time.perf_counter()
+    with _pbx.PbxReader(str(p)) as rd:
+        tbl = rd.to_table()
+    dt = time.perf_counter() - t0
+    assert dt < 5.0, f"50k-cell .pbx decode regressed to {dt:.2f}s (must stay < 5.0s)"
+    assert tbl.shape == (n_cells, n_genes)
+    assert tbl.X.nnz == X.nnz
+    assert int(np.sum(np.abs((tbl.X - X).data))) == 0
+    assert list(tbl.obs.index[:3]) == barcodes[:3]
+    assert list(tbl.obs.index[-3:]) == barcodes[-3:]
+    a = _pbx.read_pbx(str(p))
+    assert a.shape == (n_cells, n_genes)

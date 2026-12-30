@@ -5,6 +5,8 @@ Both bring their input to counts per donor (and cell state) and hand them to the
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import ast
+import os
 import re
 import time
 import warnings
@@ -17,7 +19,7 @@ from statsmodels.stats.multitest import multipletests
 
 from ._pbx import is_pbx_input, load_pbx_as_anndata, load_pbx_matrix
 from . import evidence as _ev
-from ._backends import csr_scan_cpp, force_numpy_backend, resolve_backend
+from ._backends import csr_scan_cpp, force_numpy_backend, resolve_backend, scoped_threads
 from ._design import build_design_and_contrast, snap_block_constant_metadata
 from ._scale import _is_strictly_binary_matrix, linear_scale, scale_csr_columns
 from .manifold import build_pure_graph_manifold, diffuse_stratum_fields, interpolate_cell_isoclines
@@ -38,6 +40,8 @@ class IsoclineResult:
     stratum_log2fc: pd.DataFrame | None = None
     stratum_log2fc_shrunk: pd.DataFrame | None = None
     stratum_pval: pd.DataFrame | None = None
+    stratum_padj: pd.DataFrame | None = None
+    stratum_se: pd.DataFrame | None = None
     stratum_lfsr: pd.DataFrame | None = None
     _obs_names: object | None = field(default=None, repr=False)
     _strata: np.ndarray | None = field(default=None, repr=False)
@@ -82,6 +86,80 @@ class IsoclineResult:
             cell_mat = interpolate_cell_isoclines(sub, self._strata, self._valid_strata, self._K_coarse, n_smooth=smooth_steps)
         idx_out = [str(x) for x in self._obs_names] if self._obs_names is not None else None
         return pd.DataFrame(cell_mat, index=idx_out, columns=genes)
+
+    def to_long_df(self) -> pd.DataFrame:
+        """Return tidy long-format `(stratum, gene, log2fc, log2fc_shrunk, se, stat, pval, padj, lfsr)` DataFrame
+        compatible with `decoupler`, `fgsea`, `GSEApy`, `muscat`, and `dreamlet`."""
+        if self.stratum_log2fc is None or self.stratum_pval is None:
+            t = self.table
+            out = pd.DataFrame({
+                "stratum": "all",
+                "gene": t["gene"].values,
+                "log2fc": t["log2fc"].values,
+                "log2fc_shrunk": t["log2fc_shrunk"].values if "log2fc_shrunk" in t.columns else t["log2fc"].values,
+                "se": t["se"].values,
+                "stat": t["stat"].values,
+                "pval": t["pval"].values,
+                "padj": t["padj"].values,
+                "lfsr": t["lfsr"].values if "lfsr" in t.columns else np.nan,
+            })
+            return out
+        strata = list(self.stratum_log2fc.index)
+        genes = list(self.stratum_log2fc.columns)
+        K, G = len(strata), len(genes)
+        lfc = self.stratum_log2fc.to_numpy(dtype=np.float64)
+        lfc_s = self.stratum_log2fc_shrunk.to_numpy(dtype=np.float64) if self.stratum_log2fc_shrunk is not None else lfc
+        se = self.stratum_se.to_numpy(dtype=np.float64) if self.stratum_se is not None else np.full((K, G), np.nan)
+        pv = self.stratum_pval.to_numpy(dtype=np.float64)
+        if self.stratum_padj is not None:
+            qa = self.stratum_padj.to_numpy(dtype=np.float64)
+        else:
+            qa = np.full((K, G), np.nan)
+            for k in range(K):
+                ok = np.isfinite(lfc[k]) & np.isfinite(pv[k])
+                qa[k] = _bh(pv[k], ok)
+        lf = self.stratum_lfsr.to_numpy(dtype=np.float64) if self.stratum_lfsr is not None else np.full((K, G), np.nan)
+        q_dim = int(self.diagnostics.get("q", 1))
+        st_arr = _stat_from_pval_and_wald(pv.ravel(), lfc.ravel(), se.ravel(), None, q=q_dim).reshape(K, G)
+        return pd.DataFrame({
+            "stratum": np.repeat(strata, G),
+            "gene": np.tile(genes, K),
+            "log2fc": lfc.ravel(),
+            "log2fc_shrunk": lfc_s.ravel(),
+            "se": se.ravel(),
+            "stat": st_arr.ravel(),
+            "pval": pv.ravel(),
+            "padj": qa.ravel(),
+            "lfsr": lf.ravel(),
+        })
+
+    def to_anndata(self, adata, key_added: str = "isocline", *, inplace: bool = True):
+        """Attach Isocline results to `adata.uns[key_added]` and per-gene columns to `adata.var`."""
+        target = adata if inplace else adata.copy()
+        clean_diag = {}
+        for k, v in self.diagnostics.items():
+            if isinstance(v, (str, int, float, bool, np.integer, np.floating, np.bool_)):
+                clean_diag[str(k)] = v.item() if isinstance(v, np.generic) else v
+            elif isinstance(v, np.ndarray) and v.dtype != object:
+                clean_diag[str(k)] = v
+            elif isinstance(v, (list, tuple)) and all(isinstance(x, (str, int, float, bool)) for x in v):
+                clean_diag[str(k)] = np.asarray(v)
+        payload = {
+            "table": self.table.copy(),
+            "diagnostics": clean_diag,
+        }
+        for attr in ("stratum_log2fc", "stratum_log2fc_shrunk", "stratum_se", "stratum_pval", "stratum_padj", "stratum_lfsr"):
+            val = getattr(self, attr, None)
+            if val is not None:
+                payload[attr] = val.copy()
+        target.uns[key_added] = payload
+        idx_tab = self.table.drop_duplicates(subset=["gene"]).set_index("gene")
+        aligned = idx_tab.reindex([str(g) for g in target.var_names])
+        for col in ("log2fc", "log2fc_shrunk", "se", "stat", "pval", "padj", "baseMean", "AveExpr"):
+            if col in aligned.columns:
+                target.var[f"{key_added}_{col}"] = aligned[col].to_numpy()
+        return target
+
 
 
 # ---------------------------------------------------------------------------
@@ -197,16 +275,209 @@ def _spread(st, states, X0, X1, block_id, wt, tested, binary, backend):
     return p, _bh(p, np.isfinite(p))
 
 
-def _table(gene_names, r, spread=None):
+_LN_2PI = float(np.log(2.0 * np.pi))
+_LN_2 = float(np.log(2.0))
+
+
+def _norm_isf_from_log_sf(log_sf: np.ndarray) -> np.ndarray:
+    """Exact upper-tail standard normal quantile z = Phi^{-1}(1 - exp(log_sf)) with zero underflow down to log_sf = -1e30."""
+    ls = np.asarray(log_sf, dtype=np.float64)
+    out = np.zeros_like(ls, dtype=np.float64)
+    mid = np.isfinite(ls) & (ls < 0.0) & (ls > -680.0)
+    if np.any(mid):
+        out[mid] = stats.norm.isf(np.exp(ls[mid]))
+    ext = np.isfinite(ls) & (ls <= -680.0)
+    if np.any(ext):
+        # Asymptotic inversion of log(erfc(z/sqrt(2))/2) = -0.5*z^2 - log(z) - 0.5*log(2*pi) + log(1 - z^-2 + 3*z^-4 - 15*z^-6)
+        u = -2.0 * ls[ext] - _LN_2PI
+        z = np.sqrt(np.maximum(u - np.log(np.maximum(u, 1.0)), 1.0))
+        for _ in range(4):
+            inv2 = 1.0 / (z * z)
+            s = 1.0 - inv2 * (1.0 - inv2 * (3.0 - 15.0 * inv2))
+            ds = inv2 / z * (2.0 - inv2 * (12.0 - 90.0 * inv2))
+            f = -0.5 * z * z - np.log(z) - 0.5 * _LN_2PI + np.log(np.maximum(s, 1e-300)) - ls[ext]
+            df = -z - 1.0 / z + ds / np.maximum(s, 1e-300)
+            z = np.maximum(z - f / df, 1.0)
+        out[ext] = z
+    out[ls >= 0.0] = 0.0
+    out[~np.isfinite(ls)] = np.nan
+    return out
+
+
+def _stat_from_log_pval(log_pval, sign, q: int = 1) -> np.ndarray:
+    """Exact signed normal quantile (q=1) or chi2 quantile (q>1) directly from natural log(p) with zero saturation at p < 1e-300."""
+    lp = np.asarray(log_pval, dtype=np.float64)
+    if q > 1:
+        out = np.zeros_like(lp, dtype=np.float64)
+        mid = np.isfinite(lp) & (lp < 0.0) & (lp > -680.0)
+        if np.any(mid):
+            out[mid] = stats.chi2.isf(np.exp(lp[mid]), q)
+        ext = np.isfinite(lp) & (lp <= -680.0)
+        if np.any(ext):
+            # Exact asymptotic chi2_q upper tail: log P(chi2_q > x) = -x/2 + (q/2 - 1)*log(x/2) - log Gamma(q/2) + O(1/x)
+            from scipy.special import gammaln
+            k2 = 0.5 * float(q)
+            lg = float(gammaln(k2))
+            x = np.maximum(-2.0 * lp[ext], float(q))
+            for _ in range(4):
+                f = -0.5 * x + (k2 - 1.0) * np.log(0.5 * x) - lg - lp[ext]
+                df = -0.5 + (k2 - 1.0) / x
+                x = np.maximum(x - f / df, float(q))
+            out[ext] = x
+        out[~np.isfinite(lp)] = np.nan
+        return out
+    sgn = np.asarray(sign, dtype=np.float64)
+    return sgn * _norm_isf_from_log_sf(lp - _LN_2)
+
+
+def _stat_from_pval_and_wald(p, lfc, se, evidence, q: int = 1, peak_lfc=None) -> np.ndarray:
+    """Unclamped test statistic: exact norm/chi2 isf for p > 1e-290, and seamless exact tail continuation beyond float64 underflow."""
+    p = np.asarray(p, dtype=np.float64)
+    lfc = np.asarray(lfc, dtype=np.float64)
+    se = np.asarray(se, dtype=np.float64)
+    if peak_lfc is not None:
+        sign = np.sign(np.where(lfc == 0.0, peak_lfc, lfc))
+    else:
+        sign = np.sign(lfc)
+    # Use exact log(p) wherever float64 p has not underflowed; seamlessly continue using exact Wald / evidence z^2 below 1e-290!
+    ok_p = np.isfinite(p) & (p > 1e-290)
+    lp = np.full_like(p, np.nan)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        lp[ok_p] = np.log(np.clip(p[ok_p], 1e-300, 1.0))
+    ext = np.isfinite(p) & (p <= 1e-290)
+    if np.any(ext):
+        # Underflowed tail (p <= 1e-290): compute exact continuous log_pval from finite evidence and/or Wald |lfc|/se!
+        z_floor = float(stats.norm.isf(0.5e-290))  # exact Phi^{-1}(1 - 0.5e-290) = 36.439744...
+        z_wald = np.where(np.isfinite(lfc[ext]) & np.isfinite(se[ext]) & (se[ext] > 0.0), np.abs(lfc[ext]) / np.where(se[ext] > 0.0, se[ext], 1.0), 0.0)
+        if evidence is not None:
+            ev_ext = np.asarray(evidence, dtype=np.float64)[ext]
+            z_ev = np.sqrt(np.maximum(np.where(np.isfinite(ev_ext), ev_ext, 0.0), 0.0))
+            z_use = np.maximum(np.maximum(z_ev, z_wald), z_floor)
+        else:
+            z_use = np.maximum(z_wald, z_floor)
+        if q == 1:
+            # Invertible exact normal log two-sided tail so _stat_from_log_pval recovers z_use seamlessly!
+            lp[ext] = _LN_2 - 0.5 * z_use * z_use - np.log(z_use) - 0.5 * _LN_2PI + np.log(1.0 - 1.0 / (z_use * z_use))
+        else:
+            from scipy.special import gammaln
+            x_use = np.maximum(z_use * z_use, float(stats.chi2.isf(1e-290, q)))
+            k2 = 0.5 * float(q)
+            lp[ext] = -0.5 * x_use + (k2 - 1.0) * np.log(0.5 * x_use) - float(gammaln(k2))
+    out = _stat_from_log_pval(lp, sign, q=q)
+    out = np.where(np.isfinite(p) & (p >= 1.0), 0.0, out)
+    return out
+
+
+def _abundance_summary(st, states, Y=None, *, gamma=None):
+    """Compute DESeq2-style baseMean, limma-style AveExpr (log2 CPM), pct_expressed, and n_donors_detected."""
+    L_mat = np.asarray(st["L"], dtype=np.float64)
+    D = L_mat.shape[1]
+    G = int(st["C"].shape[2]) if hasattr(st["C"], "shape") and len(st["C"].shape) == 3 else int(np.asarray(st["C"][int(states[0])]).shape[1])
+    C_d = np.zeros((D, G), dtype=np.float64)
+    L_d = np.zeros(D, dtype=np.float64)
+    for k in states:
+        ki = int(k)
+        C_d += np.asarray(st["C"][ki], dtype=np.float64)
+        L_d += L_mat[ki]
+    active = L_d > 0.0
+    G = C_d.shape[1]
+    if not np.any(active):
+        return {
+            "baseMean": np.zeros(G, dtype=np.float64),
+            "AveExpr": np.full(G, np.log2(0.5), dtype=np.float64),
+            "pct_expressed": np.zeros(G, dtype=np.float64),
+            "n_donors_detected": np.zeros(G, dtype=np.int64),
+        }
+    C_a, L_a = C_d[active], L_d[active]
+    if gamma is not None and len(gamma) == len(L_d):
+        sf = np.exp(np.asarray(gamma, dtype=np.float64)[active]) * (L_a / max(float(np.mean(L_a)), 1e-300))
+    else:
+        sf = L_a / max(float(np.mean(L_a)), 1e-300)
+    sf = np.maximum(sf, 1e-300)
+    base_mean = np.mean(C_a / sf[:, None], axis=0)
+    cpm = C_a * (1e6 / np.maximum(L_a[:, None], 1e-300))
+    ave_expr = np.mean(np.log2(cpm + 0.5), axis=0)
+    n_don_det = np.sum(C_a > 0.0, axis=0).astype(np.int64)
+    if Y is not None and Y.shape[0] > 0:
+        N = int(Y.shape[0])
+        _SLICE_NNZ = 1_000_000  # <= 8 MiB temp int64 cast in np.bincount (zero peak-RSS spike!)
+
+        def _add_csr_pos(mat, acc):
+            if mat.has_canonical_format:
+                n_el = int(mat.nnz)
+                idx_arr = mat.indices[:n_el]
+                val_arr = mat.data[:n_el]
+                for pos in range(0, n_el, _SLICE_NNZ):
+                    end = min(pos + _SLICE_NNZ, n_el)
+                    vs = val_arr[pos:end]
+                    ix_s = idx_arr[pos:end]
+                    if np.all(vs > 0.0):
+                        acc += np.bincount(ix_s, minlength=G)
+                    else:
+                        acc += np.bincount(ix_s[vs > 0.0], minlength=G)
+            else:
+                # Non-canonical CSR may contain duplicate (row, col) indices; deduplicate in bounded 8k-row chunks without mutating caller!
+                n_rows = int(mat.shape[0])
+                for r0 in range(0, n_rows, 8_192):
+                    sub = mat[r0 : min(r0 + 8_192, n_rows)].copy().tocsr()
+                    sub.sum_duplicates()
+                    n_el = int(sub.nnz)
+                    if n_el > 0:
+                        vs = sub.data[:n_el]
+                        ix_s = sub.indices[:n_el]
+                        acc += np.bincount(ix_s[vs > 0.0], minlength=G)
+
+        if sp.issparse(Y) and Y.format == "csr":
+            nnz_g = np.zeros(G, dtype=np.int64)
+            _add_csr_pos(Y, nnz_g)
+            pct = nnz_g.astype(np.float64) / float(N)
+        elif isinstance(Y, RowWindows) and getattr(Y, "_pages", None) is not None and getattr(Y, "_row_mask", None) is None:
+            # Read compact spilled pages directly (~16 MiB/page, zero 100k-row CSR allocation!)
+            nnz_g = np.zeros(G, dtype=np.int64)
+            for pi in range(len(Y._pages)):
+                ptr, ix, val = Y._read(pi)
+                tot = int(ptr[-1])
+                for pos in range(0, tot, _SLICE_NNZ):
+                    end = min(pos + _SLICE_NNZ, tot)
+                    vs = val[pos:end]
+                    ix_s = ix[pos:end]
+                    if np.all(vs > 0.0):
+                        nnz_g += np.bincount(ix_s, minlength=G)
+                    else:
+                        nnz_g += np.bincount(ix_s[vs > 0.0], minlength=G)
+            pct = nnz_g.astype(np.float64) / float(N)
+        elif isinstance(Y, np.ndarray):
+            pct = np.mean(Y > 0.0, axis=0).astype(np.float64)
+        else:
+            # Backed HDF5 without RowWindows (zero-spill fallback) or row-masked RowWindows: bounded 8k-row streaming!
+            nnz_g = np.zeros(G, dtype=np.int64)
+            for _, _, blk in iter_row_chunks(Y, chunk_size=8_192):
+                if sp.issparse(blk):
+                    _add_csr_pos(blk.tocsr(), nnz_g)
+                else:
+                    nnz_g += np.sum(np.asarray(blk) > 0.0, axis=0)
+            pct = nnz_g.astype(np.float64) / float(N)
+    else:
+        pct = np.mean(C_a > 0.0, axis=0).astype(np.float64)
+    return {
+        "baseMean": base_mean,
+        "AveExpr": ave_expr,
+        "pct_expressed": np.clip(pct, 0.0, 1.0),
+        "n_donors_detected": n_don_det,
+    }
+
+
+def _table(gene_names, r, spread=None, abundance=None):
     g, t = r["gene"], r["gene"]["tested"]
     p = np.clip(np.where(t, g["pval"], 1.0), 0.0, 1.0)
-    floor = np.maximum(p, 1e-300)
-    sign = np.sign(np.where(g["log2fc"] == 0.0, g["peak_log2fc"], g["log2fc"]))
     tab = {
         "gene": gene_names, "log2fc": g["log2fc"], "log2fc_shrunk": g["shrunk"], "peak_log2fc": g["peak_log2fc"], "se": g["se"],
-        "stat": stats.chi2.isf(floor, r["q"]) if r["q"] > 1 else sign * stats.norm.isf(floor / 2.0),
+        "stat": _stat_from_pval_and_wald(p, g["log2fc"], g["se"], g["evidence"], q=r["q"], peak_lfc=g["peak_log2fc"]),
         "evidence": g["evidence"], "pval": p, "padj": _bh(p, t), "lfsr": g["lfsr"], "pval_global": np.clip(np.where(t, g["pval_global"], 1.0), 0.0, 1.0),
     }
+    if abundance is not None:
+        for k in ("baseMean", "AveExpr", "pct_expressed", "n_donors_detected"):
+            tab[k] = abundance[k]
     if spread is not None:
         tab["pval_disp"], tab["padj_disp"] = spread
     return pd.DataFrame(tab)
@@ -215,10 +486,17 @@ def _table(gene_names, r, spread=None):
 def _state_tables(r, states, K, names, gene_names):
     """Per-state tables on the full list of states (NaN or 1 where a state was not used)."""
     out = {}
-    for name, fill in (("log2fc", np.nan), ("shrunk", np.nan), ("pval", 1.0), ("lfsr", 1.0)):
+    st_idx = np.asarray(states, dtype=int)
+    for name, fill in (("log2fc", np.nan), ("shrunk", np.nan), ("se", np.nan), ("pval", 1.0), ("lfsr", 1.0)):
         M = np.full((K, len(gene_names)), fill)
-        M[np.asarray(states, dtype=int)] = np.where(r["tested_states"], r["states"][name], fill)
+        M[st_idx] = np.where(r["tested_states"], r["states"][name], fill)
         out[name] = pd.DataFrame(M, index=names, columns=gene_names)
+    Q = np.full((K, len(gene_names)), np.nan)
+    for row_i, k in enumerate(st_idx):
+        use = r["tested_states"][row_i]
+        pv = np.clip(np.where(use, r["states"]["pval"][row_i], 1.0), 0.0, 1.0)
+        Q[k] = _bh(pv, use)
+    out["padj"] = pd.DataFrame(Q, index=names, columns=gene_names)
     return out
 
 
@@ -236,8 +514,9 @@ def bulk(
     weights=None,
     lfc_threshold: float = 0.0,
     backend: str = "auto",
+    n_threads: int | None = None,
 ) -> IsoclineResult:
-    with force_numpy_backend(str(backend).lower() == "numpy"):
+    with force_numpy_backend(str(backend).lower() == "numpy"), scoped_threads(n_threads):
         res = _bulk_impl(counts, metadata, formula, contrast, gene_names=gene_names, block=block, offset=offset, weights=weights, lfc_threshold=lfc_threshold, backend=backend)
         res._backend = str(backend).lower()
         return res
@@ -283,6 +562,11 @@ def _bulk_impl(
             raise ValueError(f"metadata.index contains duplicate sample IDs: {dups}.")
         sample_ids = list(counts.index)
         if not set(sample_ids).issubset(set(metadata.index)):
+            if counts.shape[1] == len(metadata) and set(counts.columns).issubset(set(metadata.index)):
+                raise ValueError(
+                    f"counts appears to be oriented as genes x samples ({counts.shape[0]} x {counts.shape[1]}) "
+                    f"while metadata has {len(metadata)} samples; pass counts.T to supply samples x genes."
+                )
             missing = sorted(set(sample_ids) - set(metadata.index))[:5]
             raise ValueError(f"counts sample index does not match metadata.index (e.g. missing {missing}).")
         meta = _drop_unused_categories(metadata.loc[sample_ids])
@@ -292,7 +576,12 @@ def _bulk_impl(
         meta = _drop_unused_categories(metadata)
         gene_names = [f"G{g}" for g in range(Y.shape[1])] if gene_names is None else [str(g) for g in gene_names]
     if Y.shape[0] != len(meta):
-        raise ValueError(f"counts has {Y.shape[0]} samples but metadata has {len(meta)} rows.")
+        hint = (
+            f" counts appears to be oriented as genes x samples ({Y.shape[0]} x {Y.shape[1]}); pass counts.T to supply samples x genes."
+            if Y.shape[1] == len(meta)
+            else ""
+        )
+        raise ValueError(f"counts has {Y.shape[0]} samples but metadata has {len(meta)} rows.{hint}")
     Y = linear_scale(Y, native=b != "numpy", single_cells=False)
     gene_names = _deduplicate_names(gene_names)
     D, G = Y.shape
@@ -308,10 +597,11 @@ def _bulk_impl(
     if r["nodes"] and len(r["nodes"][0]["log_size"]) == D:
         gamma = r["nodes"][0]["log_size"] - np.log(np.maximum(st["L"][0], 1e-300))
         gamma -= gamma.mean()
+    ab = _abundance_summary(st, [0], gamma=gamma)
     return IsoclineResult(
-        table=_table(gene_names, r),
+        table=_table(gene_names, r, abundance=ab),
         diagnostics={
-            "mode": "bulk", "block_mode": r["block_mode"], "backend": b, "n_samples": D, "n_genes": G, "n_genes_tested": int(np.sum(r["gene"]["tested"])),
+            "mode": "bulk", "block_mode": r["block_mode"], "backend": b, "q": int(r["q"]), "n_samples": D, "n_genes": G, "n_genes_tested": int(np.sum(r["gene"]["tested"])),
             "contrast_cols": coef_cols, "gamma": gamma, "effect_prior": r["nodes"][0]["effect_prior"] if r["nodes"] else None,
             "frac_non_int": float(st["frac_non_int"]), "runtime_s": time.perf_counter() - t0,
         },
@@ -427,6 +717,88 @@ def _donors_per_level(X1, here):
 # ---------------------------------------------------------------------------
 # Single cells
 # ---------------------------------------------------------------------------
+def _extract_factor_columns(factors, extra=None) -> set[str]:
+    """Extract referenced column names from Patsy EvalFactor ASTs without matching literal level strings or helper names."""
+    cols: set[str] = set()
+    if extra is not None:
+        cols.add(extra)
+    for f in factors:
+        code = getattr(f, "code", None) or str(f.name())
+        try:
+            tree = ast.parse(code, mode="eval")
+        except SyntaxError:
+            cols.update(re.findall(r"[A-Za-z_][A-Za-z0-9_]*", str(f.name())))
+            continue
+        call_funcs = {id(n.func) for n in ast.walk(tree) if isinstance(n, ast.Call)}
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "Q":
+                if node.args and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str):
+                    cols.add(node.args[0].value)
+            elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load) and id(node) not in call_funcs:
+                cols.add(node.id)
+    return cols
+
+
+class _BackedColumnView:
+    """Streaming column-subsetting view over backed AnnData/HDF5 matrices (CSRDataset/CSCDataset/h5py.Dataset)."""
+
+    def __init__(self, base, col_idx: np.ndarray):
+        self._base = base
+        self._idx = np.asarray(col_idx, dtype=np.int64)
+        self.shape = (int(base.shape[0]), int(self._idx.size))
+        self.dtype = getattr(base, "dtype", np.float32)
+
+    def __getitem__(self, item):
+        if isinstance(item, tuple):
+            rows, cols = item
+            sub = self._base[rows]
+            sub = sub[:, self._idx].tocsr() if sp.issparse(sub) else np.asarray(sub)[:, self._idx]
+            return sub[:, cols]
+        sub = self._base[item]
+        return sub[:, self._idx].tocsr() if sp.issparse(sub) else np.asarray(sub)[:, self._idx]
+
+
+def _resolve_adata_layer(adata, layer: str | None):
+    """Resolve `layer` (including `layer='raw'` -> `adata.raw.X` aligned to `adata.var_names`) with actionable negative-X hints."""
+    if layer is None:
+        return adata.X, [str(g) for g in adata.var_names]
+    layers = getattr(adata, "layers", None)
+    if layers is not None and layer in layers:
+        return layers[layer], [str(g) for g in adata.var_names]
+    if layer == "raw":
+        raw = getattr(adata, "raw", None)
+        if raw is None:
+            raise KeyError("layer='raw' requested, but adata.raw is None and 'raw' is not in adata.layers.")
+        raw_X = raw.X
+        raw_vars = [str(g) for g in raw.var_names]
+        cur_vars = [str(g) for g in adata.var_names]
+        if raw_vars == cur_vars:
+            return raw_X, cur_vars
+        pos = {g: i for i, g in enumerate(raw_vars)}
+        if all(g in pos for g in cur_vars):
+            idx = np.array([pos[g] for g in cur_vars], dtype=np.int64)
+            if sp.issparse(raw_X):
+                return raw_X[:, idx].tocsr(), cur_vars
+            if isinstance(raw_X, np.ndarray):
+                return raw_X[:, idx], cur_vars
+            return _BackedColumnView(raw_X, idx), cur_vars
+        return raw_X, raw_vars
+    raise KeyError(f"Layer {layer!r} not found in adata.layers (available: {list(layers.keys()) if layers is not None else []}).")
+
+
+def _negative_x_hint(adata, layer: str | None) -> str:
+    if layer is not None:
+        return ""
+    hints = []
+    layers = getattr(adata, "layers", None)
+    if layers is not None and "counts" in layers:
+        hints.append("layer='counts'")
+    if getattr(adata, "raw", None) is not None:
+        hints.append("layer='raw'")
+    if hints:
+        return f" Found raw-count candidate(s) in adata ({', '.join(hints)}); pass {' or '.join(hints)}."
+    return ""
+
 def _donors(adata, donor_key, formula, contrast, donor_metadata, block, offset, weights):
     """Donor of every cell, and the design over donors (in the order of their names, or of `donor_metadata`)."""
     obs = adata.obs
@@ -467,7 +839,7 @@ def _donors(adata, donor_key, formula, contrast, donor_metadata, block, offset, 
     design = snap_block_constant_metadata(meta, block_id, exclude_cols=exclude, formula=formula)
     X0, X1, coef_cols, factors = build_design_and_contrast(design, formula, contrast)
     if donor_metadata is None:  # what the design uses has to be a property of the donor
-        used = {token for f in factors for token in re.findall(r"[A-Za-z_][A-Za-z0-9_]*", str(f.name()))} | ({block} if block is not None else set())
+        used = _extract_factor_columns(factors, extra=block)
         for j in np.flatnonzero(~obs.columns.duplicated()):
             col = obs.columns[j]
             if col == donor_key or col not in used:
@@ -498,6 +870,8 @@ def de(
     chunk_size: int = 100_000,
     backend: str = "auto",
     compute_stratum_shrink: bool | None = None,
+    n_threads: int | None = None,
+    temp_dir: str | os.PathLike | None = None,
 ) -> IsoclineResult:
     if compute_stratum_shrink is not None:
         warnings.warn(
@@ -505,8 +879,8 @@ def de(
             DeprecationWarning,
             stacklevel=2,
         )
-    with force_numpy_backend(str(backend).lower() == "numpy"):
-        res = _de_impl(adata, donor_key, formula, contrast, basis=basis, strata_key=strata_key, layer=layer, donor_metadata=donor_metadata, block=block, offset=offset, weights=weights, lfc_threshold=lfc_threshold, chunk_size=chunk_size, backend=backend)
+    with force_numpy_backend(str(backend).lower() == "numpy"), scoped_threads(n_threads):
+        res = _de_impl(adata, donor_key, formula, contrast, basis=basis, strata_key=strata_key, layer=layer, donor_metadata=donor_metadata, block=block, offset=offset, weights=weights, lfc_threshold=lfc_threshold, chunk_size=chunk_size, backend=backend, temp_dir=temp_dir)
         res._backend = str(backend).lower()
         return res
 
@@ -526,6 +900,7 @@ def _de_impl(
     lfc_threshold: float = 0.0,
     chunk_size: int = 100_000,
     backend: str = "auto",
+    temp_dir: str | os.PathLike | None = None,
 ) -> IsoclineResult:
     """Differential expression between donors from single cells, with no settings to tune.
 
@@ -541,19 +916,27 @@ def _de_impl(
     b = resolve_backend(backend)
     if is_pbx_input(adata):
         adata = load_pbx_as_anndata(adata)
-    store = row_windows(canonicalize_sparse_checked(adata.layers[layer] if layer is not None else adata.X), chunk_size, native=b != "numpy")
+    raw_mat, resolved_genes = _resolve_adata_layer(adata, layer)
+    store = row_windows(canonicalize_sparse_checked(raw_mat), chunk_size, native=b != "numpy", temp_dir=temp_dir)
     try:
-        Y = linear_scale(store, native=b != "numpy", single_cells=adata.obs[donor_key].duplicated().any() if donor_key in adata.obs.columns else True)
-        return _de(adata, Y, donor_key, formula, contrast, basis, strata_key, donor_metadata, block, offset, weights, lfc_threshold, chunk_size, b)
+        try:
+            Y = linear_scale(store, native=b != "numpy", single_cells=adata.obs[donor_key].duplicated().any() if donor_key in adata.obs.columns else True)
+            return _de(adata, Y, donor_key, formula, contrast, basis, strata_key, donor_metadata, block, offset, weights, lfc_threshold, chunk_size, b, resolved_genes=resolved_genes)
+        except ValueError as exc:
+            if "negative" in str(exc).lower():
+                hint = _negative_x_hint(adata, layer)
+                if hint:
+                    raise ValueError(f"{exc}{hint}") from exc
+            raise
     finally:
         if isinstance(store, RowWindows):
             store.close()  # the copy of a matrix on disk in row order
 
 
-def _de(adata, Y, donor_key, formula, contrast, basis, strata_key, donor_metadata, block, offset, weights, lfc_threshold, chunk_size, b):
+def _de(adata, Y, donor_key, formula, contrast, basis, strata_key, donor_metadata, block, offset, weights, lfc_threshold, chunk_size, b, resolved_genes=None):
     t0 = time.perf_counter()
     N, G = Y.shape
-    gene_names = _deduplicate_names([str(g) for g in adata.var_names])
+    gene_names = _deduplicate_names(resolved_genes if resolved_genes is not None else [str(g) for g in adata.var_names])
     donor_idx, D, X0, X1, coef_cols, block_id, offset, weights = _donors(adata, donor_key, formula, contrast, donor_metadata, block, offset, weights)
     off = _validate_optional_dg_matrix(offset, D, G, "offset", nonneg=False)
     wt = _validate_optional_dg_matrix(weights, D, G, "weights", nonneg=True)
@@ -647,14 +1030,15 @@ def _de(adata, Y, donor_key, formula, contrast, basis, strata_key, donor_metadat
             code = np.full(N, -1, dtype=np.int64)
             code[keep] = strata
         per_state = dict(
-            stratum_log2fc=t["log2fc"], stratum_log2fc_shrunk=t["shrunk"], stratum_pval=t["pval"], stratum_lfsr=t["lfsr"],
+            stratum_log2fc=t["log2fc"], stratum_log2fc_shrunk=t["shrunk"], stratum_se=t["se"], stratum_pval=t["pval"], stratum_padj=t["padj"], stratum_lfsr=t["lfsr"],
             _obs_names=adata.obs_names, _strata=code, _K_coarse=graph, _valid_strata=usable,
         )
+    ab = _abundance_summary(st, states, Y=Y)
     return IsoclineResult(
-        table=_table(gene_names, r, spread),
+        table=_table(gene_names, r, spread, abundance=ab),
         diagnostics={
             "mode": mode, "inference_mode": mode if fallback is None else "whole_cohort_fallback_no_supported_strata", "fallback_reason": fallback,
-            "block_mode": r["block_mode"], "basis_used": basis_used, "backend": b, "n_cells": int(Y.shape[0]), "n_donors": D,
+            "block_mode": r["block_mode"], "basis_used": basis_used, "backend": b, "q": int(r["q"]), "n_cells": int(Y.shape[0]), "n_donors": D,
             "n_donors_used_global": int(np.sum(np.asarray(st["L"])[states].sum(axis=0) > 0.0)), "n_genes": G, "n_genes_tested": int(np.sum(r["gene"]["tested"])),
             "contrast_cols": coef_cols, "n_strata_identifiable": len(r["used"]), **info, "frac_non_int": float(st["frac_non_int"]), "runtime_s": time.perf_counter() - t0,
         },

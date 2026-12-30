@@ -36,7 +36,7 @@ res = isocline.de(
 print(res.table[["gene", "log2fc", "padj", "padj_disp"]].head())
 ```
 
-Pass `strata_key="cell_type"` to use existing cell-type labels, `block="patient_id"` for paired or repeated-measures designs, or `basis="X_pca"` when resolving continuous gradients without discrete marker gaps. Both `isocline.de` and `isocline.bulk` also read `.pbx` files directly (local paths, URLs, lists of files, or manifest files with cell masks) without installing extra packages.
+Pass `strata_key="cell_type"` to use existing cell-type labels, `block="patient_id"` for paired or repeated-measures designs, `basis="X_pca"` for continuous gradients, `layer="raw"` to align `adata.raw.X`, `n_threads=` to bound CPU workers, or `temp_dir=` for custom spill paths (automatically falling back to zero-spill HDF5 streaming when temporary disk space is limited). Export tidy per-stratum tables with `res.to_long_df()` or attach HDF5-serializable results with `res.to_anndata(adata)`. Both `isocline.de` and `isocline.bulk` read `.pbx` files directly without extra packages.
 
 ```python
 res = isocline.de(
@@ -53,21 +53,30 @@ res = isocline.de(
 # Bulk count matrix (samples x genes) with sample metadata DataFrame
 bulk_res = isocline.bulk(counts, metadata, formula="~ condition + batch", contrast="condition[T.treated]")
 
-# Cross-study meta-analysis across cohorts with partial or non-overlapping gene panels
+# Signed directional meta-analysis across cohorts with partial or non-overlapping gene panels
 meta_res = isocline.meta_de([res_study_1, res_study_2])
 ```
 
 ## Why Use Isocline
 
 - **Calibrated when per-cell tests fail:** Models each donor as an independent replicate with empirical-Bayes variance calibration, staying near the nominal error rate across real donor shuffles, library-size shifts, and skewed covariates (zero false calls across six of nine null suites in the figure above; unstratified mouse-muscle shuffles where arms differ in age average 71 calls, dropping to zero when balanced for age and sex).
-- **Strong ranking across single-cell and bulk data:** Reaches 0.566 mean top-500 agreement with pseudobulk `edgeR-QLF` across five real multi-donor single-cell cohorts (0.584 on the cell-state average), 0.93 AUPRC on simulated multi-donor cells, and matches `limma-voom` on small bulk cohorts (0.584 vs 0.583 AUPRC across 24 draws).
+- **Strong ranking across single-cell and bulk data:** Reaches 0.566 mean top-500 agreement with pseudobulk `edgeR-QLF` across five real multi-donor single-cell cohorts (0.585 on the cell-state average), 0.93 AUPRC on simulated multi-donor cells, and matches `limma-voom` on small bulk cohorts (0.584 vs 0.583 AUPRC across 24 draws).
 - **Mean and variance shifts in one pass:** Alongside standard differential expression (`padj`), single-cell contrasts with four or more donors report biological variance shifts (`padj_disp`) that catch bimodal or split-state genes whose average expression stays flat.
-- **Handles real-world inputs cleanly:** Automatically recovers raw molecule counts from library-normalized or `log1p`-transformed matrices, handles binary `0/1` matrices, and supports arbitrary design formulas, splines, multi-row contrasts, and nullable pandas columns.
-- **Scales to million-cell atlases on CPU:** Uses every cell without subsampling, running a real human gut cohort in 11.7 seconds, streaming backed disk files in 0.5 GiB of memory, and fitting 2 million simulated cells (40 genes per cell, 500 donors, 50 states, 6 covariates) in 3.6 minutes and 4.0 GiB on 16 CPU threads.
+- **Handles real-world inputs cleanly:** Automatically recovers raw molecule counts from library-normalized or `log1p`-transformed matrices without mutating caller arrays, handles binary `0/1` matrices, and supports arbitrary design formulas, splines, multi-row contrasts, and nullable pandas columns.
+- **Scales to million-cell atlases on CPU:** Uses every cell without subsampling, running a real human gut cohort in 12.0 seconds, streaming backed disk files in 0.6 GiB of memory, fitting 500,000 cells (500 donors, 50 states, 6 covariates) in 111.8 seconds and 3.4 GiB, and fitting 2 million cells in 105.5 seconds (1.8 minutes) and 3.8 GiB on 16 CPU threads.
 
 ## How It Works
 
 Isocline first builds an arm-blind cellular state partition from expression alone, keeping the test contrast hidden so clustering cannot create false discoveries. Within each state and across the cell-state average, it fits a donor-replicated log-normal-Poisson model that separates sequencing shot noise from between-donor biological variance. It then calibrates each gene against its own finite-sample null using robust leverage-adjusted variance estimates, and combines per-state and global evidence without dataset-specific tuning.
+
+## Reproduce
+
+Run the self-contained negative-control, invariance, and simulated recovery suite in seconds with no external downloads, or reproduce the full open-dataset benchmarks into a local cache:
+
+```bash
+python3 benchmarks/reproduce.py --quick
+python3 benchmarks/reproduce.py --all --data-dir ./data
+```
 
 ## Scope and Notes
 
@@ -81,10 +90,10 @@ MIT License — Copyright (c) 2026 Alexander Tarashansky, OpenEvidence. See [CIT
 
 ```bibtex
 @software{tarashansky2026isocline,
-  author  = {Tarashansky, Alexander and {OpenEvidence}},
-  title   = {Isocline: Zero-Tuning Donor-Aware Continuous Single-Cell and Bulk Differential Expression},
-  year    = {2026},
-  url     = {https://github.com/openevidence/isocline},
-  note    = {Corresponding author: OpenEvidence}
+  author = {Tarashansky, Alexander and {OpenEvidence}},
+  title = {Isocline: donor-replicated differential expression for single-cell and bulk RNA-seq},
+  year = {2026},
+  url = {https://github.com/openevidence/isocline},
+  note = {Corresponding author: OpenEvidence}
 }
 ```
