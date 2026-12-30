@@ -78,3 +78,13 @@ Isocline first builds an arm-blind cellular state partition from expression alon
 ## Citation and License
 
 MIT License — Copyright (c) 2026 Alexander Tarashansky, OpenEvidence. See [CITATION.cff](CITATION.cff) for citation metadata.
+
+```bibtex
+@software{tarashansky2026isocline,
+  author  = {Tarashansky, Alexander and {OpenEvidence}},
+  title   = {Isocline: Zero-Tuning Donor-Aware Continuous Single-Cell and Bulk Differential Expression},
+  year    = {2026},
+  url     = {https://github.com/openevidence/isocline},
+  note    = {Corresponding author: OpenEvidence}
+}
+```

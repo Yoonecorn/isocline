@@ -1,11 +1,16 @@
 cff-version: 1.2.0
-message: "If you use Isocline in your research, please cite it as below."
+message: "If you use Isocline in your research, please cite it using the metadata below (first author: Alexander Tarashansky; corresponding author: OpenEvidence)."
 title: "Isocline: Zero-Tuning Donor-Aware Continuous Single-Cell and Bulk Differential Expression"
-version: 1.2.0
+type: software
+version: "1.2.0"
 date-released: "2026-12-29"
 license: MIT
+repository-code: "https://github.com/openevidence/isocline"
 authors:
   - family-names: Tarashansky
     given-names: Alexander
     affiliation: OpenEvidence
-repository-code: "https://github.com/openevidence/isocline"
+  - name: OpenEvidence
+contact:
+  - name: OpenEvidence
+    website: "https://www.openevidence.com"
