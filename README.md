@@ -1,7 +1,5 @@
 # Isocline
 
-[![Paper PDF](https://img.shields.io/badge/Paper-PDF-b31b1b.svg)](paper/ISOCLINE.pdf)
-
 https://github.com/user-attachments/assets/42aa9c49-63d6-4386-b755-67e4f73e2cb3
 
 **Donor-replicated differential expression for single-cell and bulk RNA-seq with nothing to tune.**
