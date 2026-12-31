@@ -38,6 +38,14 @@ def canonicalize_sparse_checked(Y):
             if float(np.min(sl)) < -1e-9:
                 raise ValueError("Isocline requires nonnegative raw counts (found negative values).")
 
+    if sp.isspmatrix_csr(Y) or isinstance(Y, sp.csr_array):
+        from ._backends import csr_in_order, csr_scan_cpp
+        scan = csr_scan_cpp(Y)
+        if scan is not None and scan[1][0] and not scan[1][1] < -1e-9:
+            ordered = csr_in_order(Y)
+            if ordered is not None:
+                return ordered
+
     is_dok = sp.isspmatrix_dok(Y) or isinstance(Y, sp.dok_array)
     is_lil = sp.isspmatrix_lil(Y) or isinstance(Y, sp.lil_array)
     if is_dok:

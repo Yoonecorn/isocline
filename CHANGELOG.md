@@ -1,5 +1,41 @@
 # Changelog
 
+## [1.6.0] — 2026-12-31
+
+Compared with 1.5.1 on identical Google Cloud machines (16 vCPUs), one workload per machine.
+
+### Fixed
+- **Thousands of false calls in a small, unbalanced cell state.** The search for the common zero (the level at which a gene counts as unchanged) could take a step downhill and run away where most genes have few molecules. In a human gut cohort split into two groups of two healthy donors and two patients each, where two of the eight donors have 170 of the 185 cells of one state, 1.5.1 called 2,756 genes; 1.6.0 calls none. The search now only climbs. 1.4.0 and 1.5.0 have the same fault.
+- **One-way changes move the zero less.** In simulated bulk data (10,000 genes, all changed genes up 2.7-fold), at a false-discovery target of 5%:
+
+| Genes up | Samples per group | False share, 1.5.1 | 1.6.0 | True genes found, 1.5.1 | 1.6.0 |
+|---:|---:|---:|---:|---:|---:|
+| 10% | 6 | 3.4% | 3.4% | 3,701 | 3,701 |
+| 25% | 3 | 3.4% | 2.8% | 5,250 | 5,697 |
+| 25% | 6 | 3.3% | 3.3% | 9,810 | 9,810 |
+| 40% | 6 | 5.2% | 3.5% | 15,227 | 15,729 |
+| 40% | 12 | 3.3% | 3.1% | 19,113 | 19,135 |
+
+- **p-values over many cell states are accurate.** They were averages over 64 random directions, which was too few: with 24 states, 56% were more than 1.25-fold off, now 2% (6 million simulated draws per gene). Directions now follow each gene's own data, and more are added until the standard error is a tenth of the p-value.
+- **0/1 data:** thousands of genes can tie at a median, and rounding decided which of them counted. p-values could move by up to 0.01 when only the last digit of the input changed.
+
+### Changed
+- **Two questions per gene across cell states:** do the states share a change, and does any state change beyond the noise that donors carry from state to state? Simulated multi-donor cells (muscat): recall 56% to 67% at 0% false discoveries, AUPRC 0.930 to 0.947. Changes of opposite sign in different states: recall 41% to 76%. Changes in the largest state alone: 22% to 44%.
+- **Small designs:** moderated statistics are weighted by how many samples carry the contrast, instead of switching at four residual degrees of freedom.
+
+### Speed and memory
+- **Real blood atlas:** 1.26 million cells of 261 donors (lupus) take 847 to 100 s at 21.0 GiB of memory (1.5.1: 21.0 GiB), loading not counted. The axes that cell states are cut from now come from one solver that keeps all it has learned instead of restarting. All cells are used.
+- **0/1 data:** 500,000 cells take 1,610 to 194 s, and 8.8 to 4.2 GiB.
+- **NumPy's own threads no longer compete with ours:** a human gut cohort with 16 threads takes 31.9 to 14.2 s. With 8 threads on the same machine it takes 10.1 to 9.8 s.
+- Other in-memory workloads are 1 to 9% faster. Three disk-backed ones are slower: 100,000 cells in 500 states 56.1 to 60.2 s, 100,000 cells in 4 states 6.5 to 6.9 s, and 1.1 million cells 15.3 to 16.0 s. Peak memory rises by 1 to 4% in several workloads, at most from 876 to 914 MiB.
+
+### Trade-offs
+- **Most real cohorts give fewer genes:** human gut 388 to 292, COVID-19 blood 885 to 863, aging mouse muscle 974 to 870, mouse gut 255 to 215, interferon-treated blood 3,883 to 3,848. With given cell-type labels, human gut gives more (1,110 to 1,664) and mouse muscle fewer (920 to 790).
+- **Fewer of them replicate in unseen donors,** counting genes found in one half of the donors that also change in the other half, beyond chance: 23 to 19 in human gut, 53 to 48 in COVID-19 blood, 32 to 22 in mouse muscle and 1,660 to 1,644 in interferon-treated blood.
+- **The same small change in every state is found less often:** recall 3.0% to 2.0% in simulations. Recall of a 4-fold change in a 1% niche goes from 95.6% to 94.4%.
+- **Agreement with pseudobulk `edgeR-QLF` on the top 500 genes** is about the same on average (0.568 to 0.567) but falls in COVID-19 blood (0.395 to 0.376); mouse muscle (0.671 to 0.682) and interferon-treated blood (0.825 to 0.832) rise.
+- **False calls in comparisons without change:** shuffled donors give a mean of 3.5 to 0.0 calls in human gut and 64.0 to 18.6 in mouse muscle when age is ignored. Of 674 splits of real donors into groups with the same mix of conditions, 18 had at least one call in 1.5.1 and 19 in 1.6.0; the largest had 2,756 and 69 calls.
+
 ## [1.5.1] — 2026-12-31
 
 Compared with 1.5.0 on identical Google Cloud machines (16 vCPUs), one workload per machine.

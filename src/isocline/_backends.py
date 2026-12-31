@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import tempfile
 import warnings
+import weakref
 import numpy as np
 import scipy.sparse as sp
 
@@ -100,25 +101,7 @@ def _configure_c_abi(lib):
             ctypes.c_int64, ctypes.c_int64, ctypes.c_int64, c_i64p, idx_p, dt_p,
             c_i32p, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp,
         ]
-    for fn_name, idx_p, dt_p in (
-        ("csr_scaled_ata_f32_i32_c", c_i32p, c_f32p),
-        ("csr_scaled_ata_f64_i32_c", c_i32p, c_dp),
-        ("csr_scaled_ata_f32_i64_c", c_i64p, c_f32p),
-        ("csr_scaled_ata_f64_i64_c", c_i64p, c_dp),
-    ):
-        getattr(lib, fn_name).argtypes = [
-            ctypes.c_int64, ctypes.c_int64, c_i64p, idx_p, dt_p, c_dp, c_dp, c_dp, c_dp,
-        ]
-    for fn_name, idx_p, dt_p in (
-        ("csr_scaled_proj_dense_f32_i32_c", c_i32p, c_f32p),
-        ("csr_scaled_proj_dense_f64_i32_c", c_i32p, c_dp),
-        ("csr_scaled_proj_dense_f32_i64_c", c_i64p, c_f32p),
-        ("csr_scaled_proj_dense_f64_i64_c", c_i64p, c_dp),
-    ):
-        getattr(lib, fn_name).argtypes = [
-            ctypes.c_int64, ctypes.c_int64, ctypes.c_int64, c_i64p, idx_p, dt_p,
-            c_dp, c_dp, c_dp, c_dp,
-        ]
+    lib.law_in_order_c.argtypes, lib.law_in_order_c.restype = [ctypes.c_int64, ctypes.c_int64, c_i64p] + [c_vp, ctypes.c_int] * 2 + [c_vp, c_vp], ctypes.c_int
     lib.accumulate_csr_chunk_c.argtypes = [
         ctypes.c_int64, ctypes.c_int, ctypes.c_int, ctypes.c_int64,
         ctypes.c_int, ctypes.c_int,
@@ -126,16 +109,6 @@ def _configure_c_abi(lib):
         c_dp, c_dp, c_dp, c_dp, c_i64p, c_dp,
         c_i64p, c_i64p, c_i64p,
     ]
-    for fn_name, idx_p, dt_p in (
-        ("csr_scaled_ata_block_f32_i32_c", c_i32p, c_f32p),
-        ("csr_scaled_ata_block_f64_i32_c", c_i32p, c_dp),
-        ("csr_scaled_ata_block_f32_i64_c", c_i64p, c_f32p),
-        ("csr_scaled_ata_block_f64_i64_c", c_i64p, c_dp),
-    ):
-        getattr(lib, fn_name).argtypes = [
-            ctypes.c_int64, ctypes.c_int64, ctypes.c_int64, c_i64p, idx_p, dt_p,
-            c_dp, c_dp, c_dp, c_dp,
-        ]
     for _fn_dt, _dt_dt, _it_dt in (
         ("csr_accum_disp_tile_f32_i32_c", c_f32p, c_i32p),
         ("csr_accum_disp_tile_f32_i64_c", c_f32p, c_i64p),
@@ -468,71 +441,6 @@ def csr_donor_moments_zero_copy_cpp(Y, d_map_row, inv_L, w_row, wt_row, D_act: i
     return mu, sq_w, sq_wt, (indptr, indices, data, is_f32, is_i64, n_rows, n_cols)
 
 
-def csr_scaled_ata_zero_copy_cpp(indptr, indices, data, is_f32: bool, is_i64: bool, n_rows: int, n_cols: int, wt_sqrt_row, m_vec, work_buf=None):
-    if getattr(_NUMPY_ONLY, 'active', False):
-        return None
-    """Zero-copy deterministic 64-block OpenMP (D_w X)^T (D_w X m) reusing work_buf across matvecs."""
-    lib = _load_cpp_lib()
-    m_c = np.ascontiguousarray(m_vec, dtype=np.float64)
-    ata = np.empty(n_cols, dtype=np.float64)
-    c_i64p = ctypes.POINTER(ctypes.c_int64)
-    idx_pt = ctypes.POINTER(ctypes.c_int64 if is_i64 else ctypes.c_int32)
-    c_dp = ctypes.POINTER(ctypes.c_double)
-    dt_p = ctypes.POINTER(ctypes.c_float) if is_f32 else c_dp
-    wb_ptr = work_buf.ctypes.data_as(c_dp) if work_buf is not None else ctypes.cast(0, c_dp)
-    fn = getattr(lib, f"csr_scaled_ata_{'f32' if is_f32 else 'f64'}_{'i64' if is_i64 else 'i32'}_c")
-    fn(
-        n_rows, n_cols,
-        indptr.ctypes.data_as(c_i64p), indices.ctypes.data_as(idx_pt), data.ctypes.data_as(dt_p),
-        wt_sqrt_row.ctypes.data_as(c_dp), m_c.ctypes.data_as(c_dp), ata.ctypes.data_as(c_dp), wb_ptr,
-    )
-    return ata
-
-
-def csr_scaled_proj_dense_zero_copy_cpp(indptr, indices, data, is_f32: bool, is_i64: bool, n_rows: int, n_cols: int, inv_L, V_sc, shift_mu):
-    if getattr(_NUMPY_ONLY, 'active', False):
-        return None
-    """Zero-copy OpenMP Z = (Y / L) @ V_sc - shift_mu (bit-exact across 1/4/8 threads, f32/f64 x i32/i64)."""
-    lib = _load_cpp_lib()
-    V_c = np.ascontiguousarray(V_sc, dtype=np.float64)
-    sm_c = np.ascontiguousarray(shift_mu, dtype=np.float64)
-    inv_c = np.ascontiguousarray(inv_L, dtype=np.float64)
-    r_dim = int(V_c.shape[1])
-    Z_out = np.empty((n_rows, r_dim), dtype=np.float64)
-    c_i64p = ctypes.POINTER(ctypes.c_int64)
-    idx_pt = ctypes.POINTER(ctypes.c_int64 if is_i64 else ctypes.c_int32)
-    c_dp = ctypes.POINTER(ctypes.c_double)
-    dt_p = ctypes.POINTER(ctypes.c_float) if is_f32 else c_dp
-    fn = getattr(lib, f"csr_scaled_proj_dense_{'f32' if is_f32 else 'f64'}_{'i64' if is_i64 else 'i32'}_c")
-    fn(
-        n_rows, n_cols, r_dim,
-        indptr.ctypes.data_as(c_i64p), indices.ctypes.data_as(idx_pt), data.ctypes.data_as(dt_p),
-        inv_c.ctypes.data_as(c_dp), V_c.ctypes.data_as(c_dp), sm_c.ctypes.data_as(c_dp), Z_out.ctypes.data_as(c_dp),
-    )
-    return Z_out
-
-def csr_scaled_ata_block_zero_copy_cpp(indptr, indices, data, is_f32: bool, is_i64: bool, n_rows: int, n_cols: int, wt_sqrt_row, M_mat, work_buf=None):
-    if getattr(_NUMPY_ONLY, 'active', False):
-        return None
-    """Zero-copy deterministic 64-block OpenMP multi-RHS (D_w X)^T (D_w X M) reading CSR once per B columns."""
-    lib = _load_cpp_lib()
-    M_c = np.ascontiguousarray(M_mat, dtype=np.float64)
-    B = int(M_c.shape[1])
-    ata = np.empty((n_cols, B), dtype=np.float64)
-    c_i64p = ctypes.POINTER(ctypes.c_int64)
-    idx_pt = ctypes.POINTER(ctypes.c_int64 if is_i64 else ctypes.c_int32)
-    c_dp = ctypes.POINTER(ctypes.c_double)
-    dt_p = ctypes.POINTER(ctypes.c_float) if is_f32 else c_dp
-    wb_ptr = work_buf.ctypes.data_as(c_dp) if work_buf is not None else ctypes.cast(0, c_dp)
-    fn = getattr(lib, f"csr_scaled_ata_block_{'f32' if is_f32 else 'f64'}_{'i64' if is_i64 else 'i32'}_c")
-    fn(
-        n_rows, n_cols, B,
-        indptr.ctypes.data_as(c_i64p), indices.ctypes.data_as(idx_pt), data.ctypes.data_as(dt_p),
-        wt_sqrt_row.ctypes.data_as(c_dp), M_c.ctypes.data_as(c_dp), ata.ctypes.data_as(c_dp), wb_ptr,
-    )
-    return ata
-
-
 def csr_accum_disp_tile_zero_copy_cpp(
     Y_csr,
     donor_idx: np.ndarray,
@@ -575,6 +483,39 @@ def csr_accum_disp_tile_zero_copy_cpp(
     return True
 
 
+def csr_in_order(csr):
+    """A CSR matrix of floats with the columns of every row in order; None if a row holds one twice, or if this is not available."""
+    if getattr(_NUMPY_ONLY, 'active', False):
+        return None
+    lib = _load_cpp_lib()
+    if lib is None or csr.data.dtype not in (np.float32, np.float64) or csr.indices.dtype not in (np.int32, np.int64) or csr.indptr[0] != 0:
+        return None
+    index, value = (np.ascontiguousarray(a) for a in (csr.indices, csr.data))
+    ptr, index_out, value_out = np.ascontiguousarray(csr.indptr, dtype=np.int64), np.empty_like(index), np.empty_like(value)
+    if index.size and (index.min() < 0 or index.max() >= csr.shape[1]):
+        raise ValueError("A column index of the count matrix is out of range.")
+    if not lib.law_in_order_c(*csr.shape, ptr.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)), index.ctypes.data, index.itemsize, value.ctypes.data, value.itemsize, index_out.ctypes.data, value_out.ctypes.data):
+        return None
+    out = type(csr)((value_out, index_out, csr.indptr), shape=csr.shape, copy=False)
+    out.has_sorted_indices = out.has_canonical_format = True
+    return out
+
+
+_SCANNED = threading.local()
+
+
+@contextmanager
+def scanned_once():
+    """Within one analysis a matrix does not change: `csr_scan_cpp` reads it once and remembers what it found."""
+    _SCANNED.inside = getattr(_SCANNED, "inside", 0) + 1
+    try:
+        yield
+    finally:
+        _SCANNED.inside -= 1
+        if not _SCANNED.inside:
+            _SCANNED.last = None
+
+
 def csr_scan_cpp(csr):
     if getattr(_NUMPY_ONLY, 'active', False):
         return None
@@ -582,6 +523,9 @@ def csr_scan_cpp(csr):
     lib = _CPP_LIB if _CPP_LIB is not None else _load_cpp_lib()
     if lib is None or not hasattr(lib, "csr_scan_c") or csr.data.dtype not in (np.float32, np.float64):
         return None
+    before = getattr(_SCANNED, "last", None)
+    if before is not None and before[0]() is csr.data and before[1]() is csr.indptr:
+        return before[2].copy(), before[3]
     ptr = np.require(csr.indptr, dtype=np.int64, requirements=["C", "A"])
     data = np.require(csr.data, requirements=["C", "A"])
     if ptr[0] != 0 or ptr[-1] > data.size or np.any(ptr[1:] < ptr[:-1]):
@@ -589,7 +533,10 @@ def csr_scan_cpp(csr):
     total, what = np.empty(csr.shape[0]), np.empty(5)
     dp = ctypes.POINTER(ctypes.c_double)
     lib.csr_scan_c(csr.shape[0], ptr.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)), data.ctypes.data, data.dtype.itemsize, total.ctypes.data_as(dp), what.ctypes.data_as(dp))
-    return total, (bool(what[0]), float(what[1]), float(what[2]), int(what[3]), int(what[4]))
+    found = bool(what[0]), float(what[1]), float(what[2]), int(what[3]), int(what[4])
+    if getattr(_SCANNED, "inside", 0):
+        _SCANNED.last = weakref.ref(csr.data), weakref.ref(csr.indptr), total.copy(), found
+    return total, found
 
 
 def umi_rows_cpp(csr, logged, tolerances, *, convert=False, steps=None, certificate=None):
@@ -758,6 +705,52 @@ def csr_pgf_integral_indexed_cpp(
     return True
 
 
+class _QuietBlas:
+    """While native code runs, the BLAS of NumPy and SciPy (if it is OpenBLAS) keeps to the calling thread. Its own threads go on spinning for milliseconds after every product, on the cores that
+    ours need. Calls may overlap: the first sets it, the last puts back what was there."""
+
+    def __init__(self):
+        self.lock, self.inside, self.pools, self.before = threading.Lock(), 0, None, ()
+
+    @staticmethod
+    def _find():
+        from scipy.linalg import _fblas
+        pools = []
+        for module in (np.linalg._umath_linalg, _fblas):
+            try:
+                handle = ctypes.CDLL(module.__file__)
+            except OSError:
+                continue
+            for name in (f"{a}openblas_{{}}_num_threads{z}" for a in ("scipy_", "") for z in ("64_", "")):
+                try:
+                    get, put = (getattr(handle, name.format(x)) for x in ("get", "set"))
+                except AttributeError:
+                    continue
+                get.argtypes, get.restype, put.argtypes, put.restype = [], ctypes.c_int, [ctypes.c_int], None
+                pools.append((get, put))
+        return pools
+
+    def __enter__(self):
+        with self.lock:
+            if self.pools is None:
+                self.pools = self._find()
+            if self.inside == 0:
+                self.before = [get() for get, _ in self.pools]
+                for _, put in self.pools:
+                    put(1)
+            self.inside += 1
+
+    def __exit__(self, *_):
+        with self.lock:
+            self.inside -= 1
+            if self.inside == 0:
+                for (_, put), n in zip(self.pools, self.before):
+                    put(n)
+
+
+_quiet_blas = _QuietBlas()
+
+
 @contextmanager
 def scoped_threads(n_threads: int | None):
     """Temporarily set native worker threads (restoring prior setting cleanly on exit)."""
@@ -768,7 +761,8 @@ def scoped_threads(n_threads: int | None):
         lib = _load_cpp_lib()
         if lib is not None and hasattr(lib, "pql_workers_c"):
             lib.pql_workers_c()  # sync Linux affinity/cgroup quota default
-        yield
+        with _quiet_blas if lib is not None else contextlib.nullcontext():
+            yield
         return
     if isinstance(n_threads, bool) or not isinstance(n_threads, (int, np.integer)) or int(n_threads) < 1:
         raise ValueError(f"n_threads must be a positive integer or None, got {n_threads!r}.")
@@ -779,6 +773,7 @@ def scoped_threads(n_threads: int | None):
         return
     prev = int(lib.law_set_threads_c(n))
     try:
-        yield
+        with _quiet_blas:
+            yield
     finally:
         lib.law_set_threads_c(prev)

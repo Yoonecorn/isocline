@@ -252,7 +252,8 @@ def test_correlated_sum_measures_only_each_genes_own_rows(directions):
         nodes.append(dict(q=q, genes=np.array(index), molecules=rng.random(m),
                           evidence=rng.uniform(.5, 2., m), p_own=rng.random(m),
                           residual=np.zeros((m, d), dtype=np.int8), free=d-q,
-                          share=rng.random(m), rE=roots))
+                          share=rng.random(m), rE=roots, way=np.full((m, q), q ** -.5), here=np.ones(d),
+                          contrast=np.eye(d)[:, 1:1 + q], span=np.eye(d)[:, :1 + q]))
     actual, p = ev.summed_pvalues(nodes, g, directions=directions)
     expected, ref = ev.summed_pvalues(nodes, g, directions=directions, backend='numpy')
     np.testing.assert_array_equal(expected, actual)

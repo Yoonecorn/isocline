@@ -19,7 +19,7 @@ from statsmodels.stats.multitest import multipletests
 
 from ._pbx import is_pbx_input, load_pbx_as_anndata, load_pbx_matrix
 from . import evidence as _ev
-from ._backends import csr_scan_cpp, force_numpy_backend, resolve_backend, scoped_threads
+from ._backends import csr_scan_cpp, force_numpy_backend, resolve_backend, scanned_once, scoped_threads
 from ._design import build_design_and_contrast, snap_block_constant_metadata
 from ._scale import _is_strictly_binary_matrix, linear_scale, scale_csr_columns
 from .manifold import build_pure_graph_manifold, diffuse_stratum_fields, interpolate_cell_isoclines
@@ -882,7 +882,7 @@ def de(
             DeprecationWarning,
             stacklevel=2,
         )
-    with force_numpy_backend(str(backend).lower() == "numpy"), scoped_threads(n_threads):
+    with force_numpy_backend(str(backend).lower() == "numpy"), scoped_threads(n_threads), scanned_once():
         res = _de_impl(adata, donor_key, formula, contrast, basis=basis, strata_key=strata_key, layer=layer, donor_metadata=donor_metadata, block=block, offset=offset, weights=weights, lfc_threshold=lfc_threshold, chunk_size=chunk_size, backend=backend, temp_dir=temp_dir)
         res._backend = str(backend).lower()
         return res
@@ -920,7 +920,10 @@ def _de_impl(
     if is_pbx_input(adata):
         adata = load_pbx_as_anndata(adata)
     raw_mat, resolved_genes = _resolve_adata_layer(adata, layer)
-    store = row_windows(canonicalize_sparse_checked(raw_mat), chunk_size, native=b != "numpy", temp_dir=temp_dir)
+    raw_mat = canonicalize_sparse_checked(raw_mat)
+    if sp.issparse(raw_mat) and not sp.isspmatrix_csr(raw_mat):  # by rows once, not anew in every pass; a CSR array is the same data under another name
+        raw_mat = sp.csr_matrix(raw_mat)
+    store = row_windows(raw_mat, chunk_size, native=b != "numpy", temp_dir=temp_dir)
     try:
         try:
             Y = linear_scale(store, native=b != "numpy", single_cells=adata.obs[donor_key].duplicated().any() if donor_key in adata.obs.columns else True)

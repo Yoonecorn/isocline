@@ -8,9 +8,8 @@ import functools
 import math
 import numpy as np
 from scipy import optimize, sparse as sp, special
-from scipy.sparse.linalg import LinearOperator, eigsh
 
-from ._windows import row_store
+from ._windows import _lines, row_store
 from .evidence import _even, _lib, _ptr
 
 
@@ -36,6 +35,45 @@ def bbp_risk_boundary(c: float) -> tuple[float, float]:
 # ---------------------------------------------------------------------------
 # 2. Pooled within-donor hollow correlation chart (matrix-free CSR)
 # ---------------------------------------------------------------------------
+def _above(apply, Q, edge, lib=None, tol=1e-6):
+    """Eigenvalues of a symmetric operator from the largest down to the first that is not above `edge`, and their vectors. Block Lanczos from the block Q, every block at right angles to all before
+    (Golub & Underwood 1977): a basis that grows until every one of them is right to `tol` (of a residual): states can hang on the fifth digit of an axis.
+    A basis cut back to a fixed size has to find again what it lost, the more often the more axes there are."""
+    p, m, look = len(Q), 0, 32
+    basis, T = np.empty((p, 64), order="F"), np.zeros((64, 64))
+    while True:
+        b = Q.shape[1]
+        if m + b > len(T):
+            more = min(p, 2 * len(T))
+            wider, taller = np.empty((p, more), order="F"), np.zeros((more, more))
+            wider[:, :m], taller[:m, :m] = basis[:, :m], T[:m, :m]
+            basis, T = wider, taller
+        basis[:, m:m + b] = Q
+        W, own, m = apply(Q), basis[:, :m + b], m + b
+        for _ in range(2):
+            if lib is not None and b == 8:
+                part = np.zeros((m, 8))
+                W = np.ascontiguousarray(W)
+                lib.law_apart_from_c(p, m, p, _ptr(basis.T), _ptr(W), _ptr(part))
+            else:
+                part = own.T @ W
+                W -= own @ part
+            T[:m, m - b:m] += part
+        Q, R = np.linalg.qr(W)
+        size = np.linalg.norm(R, axis=1)
+        on = size > 1e-12 * max(1.0, float(np.max(np.abs(np.diag(T)[:m]))))
+        last = m >= p or not on.any()
+        if last or m >= look:
+            u, S = np.linalg.eigh(T[:m, :m], UPLO="U")
+            u, S = u[::-1], S[:, ::-1]
+            k = int(np.sum(u > edge))
+            miss, need = np.linalg.norm(R @ S[m - b:, :k + 1], axis=0), tol * np.maximum(np.abs(u[:k + 1]), 1.0)
+            if last or (k < m and np.all(miss[:k] <= need[:k]) and (miss[k] <= need[k] or u[k] + miss[k] <= edge)):
+                return u[:k + 1], own @ S[:, :k + 1]
+            look = m + max(b, m // 16)
+        Q = Q[:, on][:, :p - m]
+
+
 def pooled_hollow_chart(Y, donor_idx: np.ndarray, D: int, chunk_size: int = 50_000) -> tuple[np.ndarray, dict]:
     """Matrix-free within-donor hollow correlation spectrum + BBP risk-edge projection.
 
@@ -160,213 +198,60 @@ def pooled_hollow_chart(Y, donor_idx: np.ndarray, D: int, chunk_size: int = 50_0
     diagonal = diag_mat.sum(axis=0)
     calls = [0]
 
-    ata_work_buf = None
+    # Eight vectors at a time: the matrix is read once for all of them. The first eight do not depend on the order of genes, donors or cells: what all donors express, what they differ in, and
+    # where there are fewer donors powers of the diagonal.
+    wide = 8
+    first = mu.sum(axis=0) * scale
+    if float(np.linalg.norm(first)) <= 1e-15:
+        first = scale.copy()
+    start = [first / max(float(np.linalg.norm(first)), 1e-30)]
+    differ = (mu - mu.mean(axis=0, keepdims=True)) * scale[None, :]
+    if D_act >= 2:
+        G_mu = differ @ differ.T
+        e_mu, U_mu = np.linalg.eigh(0.5 * (G_mu + G_mu.T))
+        for a in np.argsort(e_mu)[::-1]:
+            if len(start) >= wide or e_mu[a] <= 1e-12 * max(float(e_mu[-1]), 1e-30):
+                break
+            v = differ.T @ U_mu[:, a]
+            size = float(np.linalg.norm(v))
+            if size > 1e-12:
+                start.append(v / size * (-1.0 if float(np.sum(v ** 3)) < 0.0 else 1.0))
+    power = np.ones(p)
+    for _ in range(wide):
+        power = power * diagonal * scale * scale
+        size = float(np.linalg.norm(power * scale))
+        if len(start) < wide and size > 1e-15:
+            start.append(power * scale / size)
+    start = np.column_stack(start)
+    e_0, U_0 = np.linalg.eigh(start.T @ start)
+    on = e_0 > 1e-10 * max(float(e_0[-1]), 1e-30)
+    native = _lib("auto") if zc_handles is not None or windows else None
+    if zc_handles is not None:
+        ptr, index, value = zc_handles[:3]
+        cells = _ptr(ptr), index.ctypes.data, index.itemsize, value.ctypes.data, value.itemsize
+        line, sums, work = (_lines((k * p, wide)) for k in (1, 1, min(n, 16)))  # the eight numbers of a gene in one line of the cache, not in two
 
-    def apply(v: np.ndarray) -> np.ndarray:
-        calls[0] += 1
-        m = scale * v
+    def apply(V):
+        calls[0] += V.shape[1]
+        M = scale[:, None] * V
         if zc_handles is not None:
-            from ._backends import csr_scaled_ata_zero_copy_cpp
-            ata = csr_scaled_ata_zero_copy_cpp(
-                zc_handles[0], zc_handles[1], zc_handles[2], zc_handles[3], zc_handles[4],
-                zc_handles[5], zc_handles[6], wt_sqrt_all, m, work_buf=ata_work_buf,
-            )
+            line[:, :V.shape[1]], line[:, V.shape[1]:] = M, 0.0
+            native.law_gram8_c(n, p, *cells, _ptr(wt_sqrt_all), _ptr(line), _ptr(sums), _ptr(work))
+            ata = sums[:, :V.shape[1]]
         elif windows:
-            ata = Y.gram(wt_sqrt_all, m)
+            ata = Y.gram(wt_sqrt_all, M)
         else:
-            ata = np.zeros(p, dtype=np.float64)
+            ata = np.zeros(M.shape)
             for s, e, blk in iter_row_chunks(Y, chunk_size=dense_cs):
-                sc_b = wt_sqrt_all[s:e]
-                if sp.issparse(blk):
-                    proj_b = np.asarray(blk @ m, dtype=np.float64).ravel() * (sc_b * sc_b)
-                    ata += np.asarray(blk.T @ proj_b, dtype=np.float64).ravel()
-                else:
-                    ab = np.asarray(blk, dtype=np.float64)
-                    proj_b = (ab @ m) * (sc_b * sc_b)
-                    ata += ab.T @ proj_b
-        return (ata - mu.T @ (mu @ m) - diagonal * m) * scale / float(D_act)
+                x = blk if sp.issparse(blk) else np.asarray(blk, dtype=np.float64)
+                ata += np.asarray(x.T @ (np.asarray(x @ M, dtype=np.float64) * wt_sqrt_all[s:e, None] ** 2), dtype=np.float64)
+        return (ata - mu.T @ (mu @ M) - diagonal[:, None] * M) * (scale[:, None] / float(D_act))
 
-    # Deterministic multi-RHS Block-Lanczos on large sparse CSR (1 DRAM pass per B vectors, exact Rayleigh-Ritz residual certificate!)
-    # Falls back to eigsh on small/dense matrices or if the Krylov cap is reached before convergence.
-    eig_tol = 1e-5  # of a residual: eigenvalues are then right to ten digits, and cuts are searched in the chart anew
-    u = P = None
-    if (zc_handles is not None or (not sp.issparse(Y) and not isinstance(Y, np.ndarray))) and p >= 64 and n >= 1024:
-        from ._backends import csr_scaled_ata_block_zero_copy_cpp
-        # Keep block work buffer <= ~128 MB: B = 8 for p <= 32k, B = 4 for larger p
-        B_tgt = 8 if p <= 32768 else 4
-        # Strictly gene-permutation-equivariant & donor-permutation-invariant starting block Q0 (zero RNG!):
-        # col 0 = sum_d mu_d * scale; cols 1.. = canonical right singular vectors of centered (mu * scale); pad with diagonal powers if needed
-        v0_blk = mu.sum(axis=0) * scale
-        if float(np.linalg.norm(v0_blk)) <= 1e-15:
-            v0_blk = scale.copy()
-        cols_init = [v0_blk / max(float(np.linalg.norm(v0_blk)), 1e-30)]
-        mu_sc = (mu - mu.mean(axis=0, keepdims=True)) * scale[None, :]
-        if D_act >= 2:
-            # Tiny (D_act x D_act) Gram eigendecomposition for exact canonical right singular vectors (O(D^2 p))
-            G_mu = mu_sc @ mu_sc.T
-            G_mu = 0.5 * (G_mu + G_mu.T)
-            ev_m, U_m = np.linalg.eigh(G_mu)
-            ord_m = np.argsort(ev_m)[::-1]
-            for idx_m in ord_m:
-                if len(cols_init) >= B_tgt or ev_m[idx_m] <= 1e-12 * max(float(ev_m[ord_m[0]]), 1e-30):
-                    break
-                rv = mu_sc.T @ U_m[:, idx_m]
-                rn = float(np.linalg.norm(rv))
-                if rn > 1e-12:
-                    rv /= rn
-                    # Canonical gene-permutation-invariant sign via sum of cubes (odd symmetric)
-                    s3 = float(np.sum(rv * rv * rv))
-                    if s3 < 0.0:
-                        rv = -rv
-                    cols_init.append(rv)
-        # Pad with strictly gene-permutation-equivariant powers of diagonal * scale if D_act < B_tgt
-        diag_sc = diagonal * (scale * scale)
-        d_pow = np.ones(p, dtype=np.float64)
-        for _ in range(B_tgt):
-            if len(cols_init) >= B_tgt:
-                break
-            d_pow = d_pow * diag_sc
-            vv = d_pow * scale
-            vn = float(np.linalg.norm(vv))
-            if vn > 1e-15:
-                cols_init.append(vv / vn)
-        # Orthonormalize starting block deterministically via SVD (invariant to column order & drops exact ties)
-        U0_raw = np.column_stack(cols_init)
-        G0 = U0_raw.T @ U0_raw
-        G0 = 0.5 * (G0 + G0.T)
-        ev0, V0 = np.linalg.eigh(G0)
-        keep0 = ev0 > 1e-10 * max(float(ev0[-1]), 1e-30)
-        if np.any(keep0):
-            Q_cur = (U0_raw @ V0[:, keep0]) / np.sqrt(ev0[keep0])[None, :]
-            b_cur = Q_cur.shape[1]
-            n_blk_ata = min(n, 16)
-            blk_work = np.empty(n_blk_ata * p * b_cur, dtype=np.float64) if zc_handles is not None else None
-
-            def apply_block(V_mat: np.ndarray) -> np.ndarray:
-                b_loc = V_mat.shape[1]
-                calls[0] += b_loc
-                M_mat = scale[:, None] * V_mat
-                if zc_handles is not None:
-                    wb = blk_work if b_loc == b_cur else None
-                    ata_b = csr_scaled_ata_block_zero_copy_cpp(
-                        zc_handles[0], zc_handles[1], zc_handles[2], zc_handles[3], zc_handles[4],
-                        zc_handles[5], zc_handles[6], wt_sqrt_all, M_mat, work_buf=wb,
-                    )
-                elif windows:
-                    ata_b = Y.gram(wt_sqrt_all, M_mat)
-                else:
-                    ata_b = np.zeros((p, b_loc), dtype=np.float64)
-                    for s_i, e_i, blk in iter_row_chunks(Y, chunk_size=dense_cs):
-                        sw = wt_sqrt_all[s_i:e_i]
-                        if sp.issparse(blk):
-                            t_m = np.asarray(blk @ M_mat, dtype=np.float64) * (sw * sw)[:, None]
-                            ata_b += np.asarray(blk.T @ t_m, dtype=np.float64)
-                        else:
-                            arr = np.asarray(blk, dtype=np.float64)
-                            t_m = (arr @ M_mat) * (sw * sw)[:, None]
-                            ata_b += arr.T @ t_m
-                return (ata_b - mu.T @ (mu @ M_mat) - diagonal[:, None] * M_mat) * (scale[:, None] / float(D_act))
-
-            min_dim = min(p - 1, max(32, 4 * b_cur))
-            buf_cap = min(p, max(128, min_dim + 32) + b_cur)
-            Q_buf = np.empty((p, buf_cap), dtype=np.float64)
-            HQ_buf = np.empty((p, buf_cap), dtype=np.float64)
-            cur_dim = 0
-            max_steps = 128
-            for _step in range(max_steps):
-                b_step = Q_cur.shape[1]
-                if b_step == 0:
-                    break
-                W = apply_block(Q_cur)
-                if cur_dim + b_step > Q_buf.shape[1]:
-                    new_cap = cur_dim + b_step + 64
-                    Q_nb = np.empty((p, new_cap), dtype=np.float64); Q_nb[:, :cur_dim] = Q_buf[:, :cur_dim]; Q_buf = Q_nb
-                    HQ_nb = np.empty((p, new_cap), dtype=np.float64); HQ_nb[:, :cur_dim] = HQ_buf[:, :cur_dim]; HQ_buf = HQ_nb
-                Q_buf[:, cur_dim:cur_dim + b_step] = Q_cur
-                HQ_buf[:, cur_dim:cur_dim + b_step] = W
-                cur_dim += b_step
-                Q_all = Q_buf[:, :cur_dim]
-                HQ_all = HQ_buf[:, :cur_dim]
-                # 2-pass DGKS full reorthogonalization against Q_all (machine precision < 1e-15)
-                R_orth = W - Q_all @ (Q_all.T @ W)
-                R_orth = R_orth - Q_all @ (Q_all.T @ R_orth)
-                Q_next, R_next = np.linalg.qr(R_orth, mode="reduced")
-                col_n = np.linalg.norm(R_next, axis=1) if R_next.size else np.empty(0)
-                r_max = float(np.max(col_n)) if col_n.size else 0.0
-                # Exact symmetric projected matrix T = Q_all^T (H Q_all)
-                T_mat = Q_all.T @ HQ_all
-                T_mat = 0.5 * (T_mat + T_mat.T)
-                th, S_eig = np.linalg.eigh(T_mat)
-                ord_t = np.argsort(th)[::-1]
-                th = th[ord_t]
-                S_eig = S_eig[:, ord_t]
-                n_act = int(np.sum(th > edge))
-                has_below = bool(th[-1] <= edge)
-                if cur_dim >= min_dim and has_below:
-                    # Exact residual norms for top (n_act + 1) Ritz pairs (works identically before & after thick restart!)
-                    chk_hi = min(cur_dim, max(1, n_act + 1))
-                    S_top = S_eig[:, :chk_hi]
-                    Res_top = HQ_all @ S_top - (Q_all @ S_top) * th[:chk_hi][None, :]
-                    res_norms = np.linalg.norm(Res_top, axis=0)
-                    if n_act == 0:
-                        if float(th[0] + res_norms[0]) <= edge or float(res_norms[0]) <= 1e-4 * max(edge, 1.0):
-                            u = th
-                            P = Q_all @ S_eig
-                            break
-                    else:
-                        req_act = eig_tol * np.maximum(np.abs(th[:n_act]), 1.0)
-                        act_ok = bool(np.all(res_norms[:n_act] <= req_act))
-                        bnd_ok = (n_act >= cur_dim) or (float(th[n_act] + res_norms[n_act]) <= edge) or (float(res_norms[n_act]) <= eig_tol * max(abs(float(th[n_act])), 1.0))
-                        if act_ok and bnd_ok:
-                            u = th
-                            P = Q_all @ S_eig
-                            break
-                if r_max <= 1e-13:
-                    u = th
-                    P = Q_all @ S_eig
-                    break
-                # Thick-Restart (Wu-Simon 2000): compress subspace once cur_dim >= max(128, n_act + 64) keeping top Ritz vectors + exact HQ!
-                cap = min(p - 1, max(128, n_act + 64))
-                if cur_dim >= cap:
-                    k_keep = min(cur_dim - b_cur, max(n_act + 16, 48))
-                    if k_keep > 0:
-                        S_keep = S_eig[:, :k_keep]
-                        Q_buf[:, :k_keep] = Q_all @ S_keep
-                        HQ_buf[:, :k_keep] = HQ_all @ S_keep
-                        cur_dim = k_keep
-                        Q_all = Q_buf[:, :cur_dim]
-                        HQ_all = HQ_buf[:, :cur_dim]
-                        Q_next = Q_next - Q_all @ (Q_all.T @ Q_next)
-                        Q_next = Q_next - Q_all @ (Q_all.T @ Q_next)
-                        Q_next, R_next = np.linalg.qr(Q_next, mode="reduced")
-                        col_n = np.linalg.norm(R_next, axis=1) if R_next.size else np.empty(0)
-                        r_max = float(np.max(col_n)) if col_n.size else 0.0
-                        if r_max <= 1e-13:
-                            u = th[:k_keep]
-                            P = Q_all
-                            break
-                keep_n = col_n > 1e-12 * max(r_max, 1e-30)
-                Q_cur = Q_next[:, keep_n]
-            del blk_work, Q_buf, HQ_buf
-
-    if u is None:
-        if zc_handles is not None:
-            ata_work_buf = np.empty(min(n, 64) * p, dtype=np.float64)
-        H = LinearOperator((p, p), matvec=apply, dtype=np.float64)
-        k = min(p - 1, max(4, int(np.ceil(np.log2(p)))))
-        v0 = mu.sum(axis=0) * scale
-        if float(np.linalg.norm(v0)) <= 1e-15:
-            v0 = scale.copy()
-        while True:
-            u, P = eigsh(H, k=k, which="LA", v0=v0, tol=eig_tol)
-            if float(u[0]) <= edge or k == p - 1:
-                break
-            k = min(p - 1, k * 2)
+    u, P = _above(apply, (start @ U_0[:, on]) / np.sqrt(e_0[on]), edge, native)
+    if zc_handles is not None:
+        del line, sums, work
 
     # Zero-copy handles hold no duplicated float64 matrices; use directly for projection then release.
-    ord_e = np.argsort(u)[::-1]
-    u = u[ord_e]
-    P = P[:, ord_e]
     active = u > edge
     eig = u[active]
     V = P[:, active].copy()
@@ -381,11 +266,8 @@ def pooled_hollow_chart(Y, donor_idx: np.ndarray, D: int, chunk_size: int = 50_0
     else:
         shift_mu = mu.mean(axis=0) @ V_sc
         if zc_handles is not None:
-            from ._backends import csr_scaled_proj_dense_zero_copy_cpp
-            Z = csr_scaled_proj_dense_zero_copy_cpp(
-                zc_handles[0], zc_handles[1], zc_handles[2], zc_handles[3], zc_handles[4],
-                zc_handles[5], zc_handles[6], inv_L_all, V_sc, shift_mu,
-            )
+            Z = np.empty((n, r))
+            native.law_onto_c(n, p, r, *cells, _ptr(inv_L_all), _ptr(np.ascontiguousarray(V_sc)), _ptr(np.ascontiguousarray(shift_mu)), _ptr(Z))
         elif windows:
             Z = Y.project(V_sc)
             Z *= inv_L_all[:, None]

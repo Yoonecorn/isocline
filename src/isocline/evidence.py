@@ -37,6 +37,8 @@ RADII = np.r_[0.01, np.arange(0.15, 10.0, 0.15), np.geomspace(10.0, ZMAX, 24)]
 ZFINE = np.linspace(0.0, ZMAX, 1541)
 WINDOWS = 2.0 ** -np.arange(1, 6)  # how much of all genes informs a gene's donor variance: all alike, or a triangle as wide at half height; the data choose
 LN2 = math.log(2.0)
+EVERYWHERE = 0.1  # part of the directions of an integral that is uniform: none weighs more than ten times what it should
+ENOUGH = 0.1  # an integral over directions ends when its standard error is this part of it: errors of that size put a hundredth more p-values below a cut than there should be
 
 _TYPES = {"float64": ctypes.c_double, "float32": ctypes.c_float, "int64": ctypes.c_int64, "int8": ctypes.c_int8, "uint8": ctypes.c_uint8, "int32": ctypes.c_int32}
 _D, _F, _I, _B, _U, _L = (ctypes.POINTER(t) for t in _TYPES.values())
@@ -82,7 +84,10 @@ def configure(lib):
         "law_per_donor_scan_c": [i64, i64, at, i, _I, _D, _D, _D, _D],
         "law_evidence_c": [i64, i, i, i, i, i, i] + [_D] * 8 + [f64, f64, _D, _I, _D, _D, i, f64, _D, i, _D, _D, _D, _D, _F, _F, _F, _D],
         "law_pool_c": [i64, i, i64, _F, _F, _D, _D],
-        "law_sum_indexed_c": [i, i64, _I, i, i, i, ctypes.POINTER(at), _I, _D, _D, _D, i, f64, _D, _D, _I, i64, _D, _D],
+        "law_detect_c": [i64, i64, i, _D, _D, f64, _D, i] + [_D] * 5,
+        "law_gram_c": [i64, i64, i, _D, _D, _D],
+        "law_free_scores_c": [i, i64, _I, i, ctypes.POINTER(at), _I, _D, _D, _D, _D, f64, _D],
+        "law_sum_indexed_c": [i, i64, _I, i, i, i, ctypes.POINTER(at), _I, _D, _D, _D, i, f64, _D, _D, _I, i64, f64, f64, _D, _D],
         "law_cr2_c": [i, i64, i, i, _D, _D, _D, _D, _D, _D, _D, _D, _D, _D, _U, _D],
         "law_pursue_c": [i64, i, _D, _L, i, i, _D, i, i, _I, _L, _D],
         "law_gaps_c": [i64, i, _D, _L, i, i, _I, _L, _D],
@@ -95,6 +100,9 @@ def configure(lib):
         "law_destinations_c": [i, i, i64, i64, _I, at, i, _U, _D, _I, _D, _D],
         "law_cloud_c": [i64, i, _D, _I, _D, _D],
         "law_turn_c": [i64, i, i, _D, _I, _D, _D, _D],
+        "law_gram8_c": [i64, i64, _I, at, i, at, i, _D, _D, _D, _D],
+        "law_onto_c": [i64, i64, i, _I, at, i, at, i, _D, _D, _D, _D],
+        "law_apart_from_c": [i64, i64, i64, _D, _D, _D],
     }.items():
         fn = getattr(lib, name)
         fn.argtypes, fn.restype = args, None
@@ -102,6 +110,7 @@ def configure(lib):
         ("law_pair_table_c", [i, i64, *source] + [_D] * 4 + [_I], at),
         ("law_pair_open_c", [at, i, i64, i, i, _I] + [_D] * 5, at),
         ("law_final_cells_c", [at], _D),
+        ("law_zero_fit_c", [i64, i, i] + [_D] * 6, f64),
         ("law_open_c", [i64, i64, i, i, *source, i64] + [_D] * 8 + [_I], at),
         ("law_table_c", [at, i, i, i, f64, f64, f64, f64, f64] + [_D] * 5, i64),
         ("law_shapes_c", [i64, i, i, _D, _D, _I, _D, f64, i, _I, i, _D, f64, _D, _D], i),
@@ -1007,17 +1016,28 @@ def _zero(b, var, far, E, s2, lib):
         b = np.ascontiguousarray(b)
         lib.law_zero_c(*b.shape, len(s2), _ptr(b), _ptr(var), _ptr(far), _ptr(E), _ptr(s2), 1e-2, small, _ptr(c))
         return c
-    t, pi = var[:, None] + s2[None] * E[:, None], None
+    t, pi, high, start, step, cut = var[:, None] + s2[None] * E[:, None], None, -np.inf, c, 0.0, False
     for _ in range(200):
         d = b - c
         L = -0.5 * (np.maximum(far * var + np.sum(c * (c - 2.0 * b), axis=1), 0.0)[:, None] / t + b.shape[1] * np.log(t))
-        L = np.maximum(np.exp(L - L.max(axis=1, keepdims=True)), 1e-35)
+        top = L.max(axis=1, keepdims=True)
+        L = np.maximum(np.exp(L - top), 1e-35)
         pi = _most_likely(L, 1e-2, pi)
         if len(pi) > 1 and pi[0] < 0.5:
             rest = float(pi[1:].sum())
             pi = pi.copy()
             pi[0] = 0.5
             pi[1:] = pi[1:] * (0.5 / rest) if rest > 0.0 else 0.5 / (len(pi) - 1)
+        now = float(np.sum(top[:, 0] + np.log(L @ pi)))
+        if now < high - 1e-2:  # a step that went down: half of it
+            step = 0.5 * step
+            if np.max(np.abs(step)) < small:
+                return start
+            c, cut = start + step, True
+            continue
+        if cut and now <= high + 1e-2:  # down at first, then nothing to gain: this is the top
+            return start
+        high, start, cut = now, c, False
         r = L * pi / (L @ pi)[:, None]
         one, two = np.sum(r / t, axis=1)[:, None], np.sum(r / t ** 2, axis=1)[:, None]
         step = np.sum(one * d, axis=0) / np.maximum(np.sum(one - (two - one ** 2) * d * d, axis=0), 0.1 * one.sum())  # Newton; at most ten times the step of EM
@@ -1183,13 +1203,16 @@ def _pool(E, lP, T, lib):
     return out / G
 
 
-def _unit(key):
+def _mix(key):
     with np.errstate(over="ignore"):
         z = (key + np.uint64(0x9E3779B97F4A7C15)).astype(np.uint64)
         z = (z ^ (z >> np.uint64(30))) * np.uint64(0xBF58476D1CE4E5B9)
         z = (z ^ (z >> np.uint64(27))) * np.uint64(0x94D049BB133111EB)
-        z = z ^ (z >> np.uint64(31))
-    return ((z >> np.uint64(11)).astype(np.float64) + 0.5) / 9007199254740992.0
+        return z ^ (z >> np.uint64(31))
+
+
+def _unit(key):
+    return ((_mix(key) >> np.uint64(11)).astype(np.float64) + 0.5) / 9007199254740992.0
 
 
 def weighted_medians(Y, W, lib):
@@ -1282,13 +1305,19 @@ _LOG_PMIN = math.log(1e-300)
 
 
 
-def _smyth_moderated_pown(pown, A, bt, v_cal, x, rho, q, free_df, cr2_df, delta, odd, order, lib=None):
-    if free_df <= 4:
-        return pown
+def _averaging(X, q):
+    """How far a contrast (the last q columns of X) averages over samples: one minus the leverage in it of the samples that carry it. 1 - 1 / D for D equal samples, 0 where it rests on one alone.
+    The excess kurtosis of an effect is that of single samples times this leverage, so it says how far the effect's noise can be taken as normal."""
+    p = X.shape[1]
+    h = np.sum(np.linalg.qr(X)[0] ** 2, axis=1) - (np.sum(np.linalg.qr(X[:, :p - q])[0] ** 2, axis=1) if p > q else 0.0)
+    h = np.clip(h, 0.0, 1.0)
+    return 1.0 - float(np.sum(h * h) / max(float(np.sum(h)), 1e-300))
+
+
+def _smyth_moderated_pown(pown, A, bt, v_cal, x, rho, q, free_df, cr2_df, delta, odd, order, w_nu, lib=None):
     G_n = len(pown)
     if G_n < 2:
         return pown
-    w_nu = float(free_df - 4) / float(free_df - 2)
     if lib is not None and hasattr(lib, "law_smyth_mod_prep_c") and bt.ndim == 2 and x.shape[1] <= 128:
         z_bar_sq = np.empty(G_n, dtype=np.float64)
         iqr_diff = np.empty(G_n, dtype=np.float64)
@@ -1491,12 +1520,13 @@ def _eb_cr2_scale(R_g, nu_g, ok_g):
     var_sampling = float(np.median(special.polygamma(1, 0.5 * nu_ok)))
     ve_mad = max(0.0, mad_e * mad_e - var_sampling)
     dev = e_ok - log_r0
-    up = dev[dev > 0.0]
-    if up.size >= 5:
+    half = dev.size // 2  # of the genes lie above the median; those that rounding alone puts there or not add nothing
+    if half >= 5:
+        up = dev[dev > 0.0]
         nu_med = float(np.median(nu_ok))
         qs = (np.arange(1, 100) + 0.5) / 200.0 + 0.5
         ref_up = np.log(np.maximum(special.chdtri(nu_med, 1.0 - qs) / nu_med, 1e-12)) - math.log(max(float(special.chdtri(nu_med, 0.5) / nu_med), 1e-12))
-        ve_up = max(0.0, float(np.mean(up * up)) - float(np.mean(ref_up * ref_up)))
+        ve_up = max(0.0, float(np.sum(up * up)) / half - float(np.mean(ref_up * ref_up)))
     else:
         ve_up = 0.0
     d0 = _smyth_d0(max(ve_mad, ve_up))
@@ -1821,8 +1851,11 @@ def fit_node(C, LL, X, q=1, *, keep=None, off=None, pc=None, wt=None, sizes=True
         small = 0.01 * math.sqrt(np.median(var))
         E_zero = np.maximum(E, np.maximum(var, 1e-2))
         sb0, sv0, sf0 = fits.scores(E)
+        G_z, zero_at = len(sv0), tuple(np.ascontiguousarray(a, dtype=np.float64) for a in (sb0, sv0, sf0, E_zero, s2))
 
         def _zero_ll(c_try):
+            if lib is not None:
+                return lib.law_zero_fit_c(G_z, q, len(s2), *map(_ptr, zero_at), _ptr(np.ascontiguousarray(c_try, dtype=np.float64)))
             t_m = sv0[:, None] + s2[None] * E_zero[:, None]
             r2_m = np.maximum(sf0 * sv0 + np.sum(c_try * (c_try - 2.0 * sb0), axis=1), 0.0)
             logL = -0.5 * (r2_m[:, None] / t_m + q * np.log(t_m))
@@ -1857,7 +1890,7 @@ def fit_node(C, LL, X, q=1, *, keep=None, off=None, pc=None, wt=None, sizes=True
         coef, var = fits.fit(E)
         mu = np.exp(np.minimum(LL[:, None] + (0.0 if off is None else off[:, at]) + X @ coef.T, 40.0))
         w = mu / (1.0 + (E[None] + (0.0 if pc is None else pc[:, at])) * mu) * (1.0 if wt is None else wt[:, at])
-        F = np.linalg.inv(np.einsum("di,dg,dj->gij", X, w, X) + 1e-10 * np.eye(p))
+        F = np.linalg.inv(_gram(X, w, lib) + 1e-10 * np.eye(p))
         d = np.einsum("gij,gj->gi", F, np.einsum("di,dg->gi", X, w * (depth[:, at] if depth.ndim == 2 else depth[:, None])))[:, -q:]
         v = np.ascontiguousarray(v + (var * np.einsum("gi,gi->g", d, np.linalg.solve(F[:, -q:, -q:], d[:, :, None])[:, :, 0]) / 3.0)[:, None])
     terminal = fits if (isinstance(fits, Fits) and lib is not None and cluster is None) else None
@@ -1892,12 +1925,20 @@ def fit_node(C, LL, X, q=1, *, keep=None, off=None, pc=None, wt=None, sizes=True
     size = np.empty(D)
     size[turn] = LL
     beyond = np.maximum(e - table[:, 0], 0.0)
-    pown = _smyth_moderated_pown(pown, A, bt, v_cal, x, rho, q, D - p, cr2_df, delta, odd, order, lib=lib)
+    back = np.empty(G, dtype=np.int64)
+    back[order] = np.arange(G)
+    way = coef[:, -q:].copy() if q > 1 else np.sign((post_w * b).sum(axis=1))[:, None]
+    way[~np.any(way, axis=1)] = 1.0
+    way /= np.linalg.norm(way, axis=1)[:, None]
+    here, contrast, span = np.zeros(samples), np.zeros((samples, q)), np.zeros((samples, p))
+    tested, r_x = np.linalg.qr(X[:, -q:])
+    here[unit], contrast[unit], span[unit] = 1.0, tested * np.where(np.diag(r_x) < 0.0, -1.0, 1.0), np.linalg.qr(X)[0]
+    pown = _smyth_moderated_pown(pown, A, bt, v_cal, x, rho, q, D - p, cr2_df, delta, odd, order, _averaging(X, q), lib=lib)
     pown = _donor_share_ebsafe_pown(pown, beyond, table, lP, s[:, 6], float(pi[1:].sum()), backend)
     return {
         "evidence": e, "beyond": beyond, "p_own": pown, "E": table, "lP": lP, "rE": rE, "effect": s[:, 0], "var": s[:, 1], "donor_var": np.exp(s[:, 2]),
         "shrunk": s[:, 3], "lfsr": np.minimum(s[:, 4], 1.0 - s[:, 4]), "p_null": s[:, 5], "share": s[:, 6], "log_size": size, "residual": residual, "molecules": total,
-        "free": D - p, "effect_prior": pi, "loglik": ll, "window": float(np.r_[1.0, WINDOWS][window]),
+        "free": D - p, "way": way[back], "here": here, "contrast": contrast, "span": span, "effect_prior": pi, "loglik": ll, "window": float(np.r_[1.0, WINDOWS][window]),
     }
 
 
@@ -1920,7 +1961,7 @@ def pooled_pvalues(nodes, backend="auto"):
 def noise_correlation(nodes, G, lib):
     """Correlation of the donors' noise between nodes, by least squares over the genes both nodes see: a gene's residual products average
     sqrt(free free' share share') r. Of every node: residual: standardised residuals in steps of 1/16 (its genes x all samples), share: donor part of the variance of its genes,
-    free: residual degrees of freedom."""
+    free: residual degrees of freedom. Returns it as it bears on sums of states, and per donor: over what the two designs leave of the donors in common."""
     N = len(nodes)
     top, low, place = np.zeros((N, N)), np.zeros((N, N)), np.full((N, G), -1, dtype=np.int64)
     for i, n in enumerate(nodes):
@@ -1938,16 +1979,64 @@ def noise_correlation(nodes, G, lib):
                 top[i, j] = top[j, i] = np.sum(np.sqrt(s) * np.sum(a * b, axis=1))
                 low[i, j] = low[j, i] = np.sum(s)
     free = np.sqrt([n["free"] for n in nodes])
-    C = np.clip(top / np.maximum(low * np.outer(free, free), 1e-300), -0.999, 0.999)
-    np.fill_diagonal(C, 1.0)
-    w, V = np.linalg.eigh(C)
-    C = (V * np.maximum(w, 1e-4)) @ V.T
-    d = np.sqrt(np.diag(C))
-    return np.ascontiguousarray(C / np.outer(d, d))
+    here, spans = np.stack([n["here"] for n in nodes], axis=1), np.concatenate([n["span"] for n in nodes], axis=1)
+    first = np.r_[0, np.cumsum([n["span"].shape[1] for n in nodes])[:-1]]
+    apart = np.stack([np.sum(n["span"] ** 2, axis=1) for n in nodes]) @ here
+    both = np.stack([np.add.reduceat(np.sum((n["span"].T @ spans) ** 2, axis=0), first) for n in nodes])
+    common = here.T @ here - apart - apart.T + both
+
+    def valid(C):
+        np.fill_diagonal(C, 1.0)
+        w, V = np.linalg.eigh(C)
+        C = (V * np.maximum(w, 1e-4)) @ V.T
+        d = np.sqrt(np.diag(C))
+        return np.ascontiguousarray(C / np.outer(d, d))
+
+    alone = common <= 1e-6  # nothing left in common: no correlation to see
+    return tuple(valid(np.clip(np.where(alone & off, 0.0, top / np.maximum(low * scale, 1e-300)), -0.999, 0.999)) for scale, off in ((np.outer(free, free), False), (np.where(alone, 1.0, common), True)))
+
+
+def _summed_scores(nodes, row, share, r, rE, lib):
+    """Of every gene the evidence at its states' moderated p-values, summed twice: as they are, and after the noise that donors carry from state to state is taken out.
+    The scores z of a gene (signed; one per state and tested column) have covariance C: one on the diagonal, sqrt(share share') r times the overlap of the two contrasts beside it. C^(-1/2) z are the independent scores
+    closest to z (ZCA whitening; Kessy et al. 2018): a change in one state stands against what its donors do in the others."""
+    G, at = len(row), np.r_[0, np.cumsum([n["q"] for n in nodes])].astype(np.int64)
+    M, state = int(at[-1]), np.repeat(np.arange(len(nodes)), [n["q"] for n in nodes])
+    Z, S = np.zeros((G, M)), np.zeros((G, M))
+    for i, n in enumerate(nodes):
+        on, own = row[:, i] >= 0, slice(at[i], at[i + 1])
+        ix = row[on, i]
+        Z[on, own] = np.minimum(_inv_tail_at(noise_tail(n["q"], ZFINE), n["p_own"][ix]), ZMAX)[:, None] * n["way"][ix]
+        S[on, own] = np.sqrt(np.clip(share[on, i], 0.0, 1.0))[:, None]
+    U = np.concatenate([n["contrast"] for n in nodes], axis=1)
+    B = np.ascontiguousarray((U.T @ U) * r[np.ix_(state, state)])
+    out = np.zeros((2, G))
+    if lib is not None:
+        roots = (ctypes.c_void_p * len(nodes))(*(ctypes.cast(_ptr(a), ctypes.c_void_p) for a in rE))
+        lib.law_free_scores_c(len(nodes), G, _ptr(at), len(NOISE), roots, _ptr(row), _ptr(Z), _ptr(S), _ptr(B), _ptr(NOISE), ZMAX, _ptr(out))
+        return out
+    for g0 in range(0, G, 64):
+        block = slice(g0, g0 + 64)
+        C = S[block, :, None] * S[block, None, :] * B
+        C[:, np.arange(M), np.arange(M)] = 1.0
+        w, V = np.linalg.eigh(C)
+        free = np.einsum("gij,gj->gi", V, np.einsum("gji,gj->gi", V, Z[block]) / np.sqrt(np.maximum(w, 1e-6)))
+        for i in range(len(nodes)):
+            on = np.flatnonzero(row[block, i] >= 0)
+            roots, g = rE[i][row[block, i][on]], np.arange(len(on))
+            for k, z in enumerate((Z[block], free)):
+                far = np.minimum(np.linalg.norm(z[on, at[i]:at[i + 1]], axis=1), ZMAX)
+                a = np.clip(np.searchsorted(NOISE, far, side="right") - 1, 0, len(NOISE) - 2)
+                f = (far - NOISE[a]) / (NOISE[a + 1] - NOISE[a])
+                out[k, block][on] += (roots[g, a] + f * (roots[g, a + 1] - roots[g, a])) ** 2
+    return out
 
 
 def _sum_own(rE, row, share, dims, corr, ident, T_obs, ndir, seed, lib):
-    """Per-gene exact correlated multi-state null p-value P_0(sum_i E_i(Z_i) >= T_obs[g]) — zero cross-gene pooling!"""
+    """Of every gene the probability P_0(sum_i E_i(Z_i) >= T_obs[g]) under no change, zero cross-gene pooling. corr: correlation of the noise that donors carry from state to state; None: independent states.
+
+    Noise = radius * direction, and along a direction the sum passes T once: only directions are drawn. They lie near the axes along which the null comes to T soonest, one state alone or all
+    together, as near and as often as the distance to T along each axis says; a part EVERYWHERE is uniform. Rounds of ndir directions follow until the standard error is ENOUGH of the probability."""
     G, N = row.shape
     Z = len(NOISE)
     R, q = len(RADII), int(dims[0])
@@ -1957,7 +2046,8 @@ def _sum_own(rE, row, share, dims, corr, ident, T_obs, ndir, seed, lib):
     out = np.ones(G, dtype=np.float64)
     if lib is not None:
         roots = (ctypes.c_void_p * N)(*(ctypes.cast(_ptr(a), ctypes.c_void_p) for a in rE))
-        lib.law_sum_indexed_c(N, G, _ptr(dims), Z, R, ndir, roots, _ptr(row), _ptr(share), _ptr(corr), _ptr(pos), len(pos), ZMAX, _ptr(RADII), _ptr(lsurv), _ptr(ident), seed, _ptr(T_obs), _ptr(out))
+        lib.law_sum_indexed_c(N, G, _ptr(dims), Z, R, ndir, roots, _ptr(row), _ptr(share), None if corr is None else _ptr(corr), _ptr(pos), len(pos), ZMAX, _ptr(RADII), _ptr(lsurv),
+                              _ptr(ident), seed, EVERYWHERE, ENOUGH, _ptr(T_obs), _ptr(out))
         return out
     for g in range(G):
         on = np.flatnonzero(row[g] >= 0)
@@ -1966,50 +2056,74 @@ def _sum_own(rE, row, share, dims, corr, ident, T_obs, ndir, seed, lib):
             continue
         dn, sg = dims[on], share[g, on]
         M, use = int(dn.sum()), np.arange(q)[:, None] < dn[None]
-        ls = lsurv[M - 1]
-        C = np.sqrt(np.outer(sg, sg)) * corr[np.ix_(on, on)]
+        ls, tg = lsurv[M - 1], float(T_obs[g])
+        C = np.eye(n) if corr is None else np.sqrt(np.outer(sg, sg)) * corr[np.ix_(on, on)]
         np.fill_diagonal(C, 1.0)
         Q = np.zeros((n, n))
         for i in range(n):
             for j in range(i + 1):
                 t = C[i, j] - Q[i, :j] @ Q[j, :j]
                 Q[i, j] = math.sqrt(max(t, 1e-6)) if i == j else t / Q[j, j]
+        tables = np.stack([rE[i][row[g, i]] for i in on])  # (n, Z)
+
+        def passes(size):
+            """Where along each direction, given by the size of every state's score at radius one, the sum comes to T: log of the null beyond, and the radius."""
+            x = np.minimum(size[:, :, None] * RADII[None, None] * ((len(pos) - 1) / ZMAX), len(pos) - 1.000001)
+            i_x = x.astype(int)
+            zp = pos[i_x] + (x - i_x) * (pos[i_x + 1] - pos[i_x])
+            zi = np.minimum(zp.astype(int), Z - 2)
+            each = np.arange(n)[None, :, None]
+            vals = tables[each, zi] + (zp - zi) * (tables[each, zi + 1] - tables[each, zi])
+            s = np.sum(vals * vals, axis=1)  # (directions, R)
+            return np.array([(0.0, RADII[0]) if tg <= a[0] else (ls[-1], RADII[-1]) if tg >= a[-1] else (np.interp(tg, a, ls), np.interp(tg, a, RADII)) for a in s]).T
+
+        def value(z):
+            """Evidence of every state at the size z of its score, along the grids as above."""
+            x = np.minimum(z * ((len(pos) - 1) / ZMAX), len(pos) - 1.000001)
+            i_x = x.astype(int)
+            zp = pos[i_x] + (x - i_x) * (pos[i_x + 1] - pos[i_x])
+            zi = np.minimum(zp.astype(int), Z - 2)
+            return (tables[np.arange(n), zi] + (zp - zi) * (tables[np.arange(n), zi + 1].astype(np.float64) - tables[np.arange(n), zi])) ** 2
+
+        def together(add):
+            """The axis on which every state changes by so much, in every coefficient."""
+            s = np.stack([add[u] @ Q[u] for u in use])
+            return s / np.maximum(np.linalg.norm(s, axis=1), 1e-300)[:, None]
+
+        axes = np.zeros((n + 1, q, n))
+        axes[:n] = Q[:, None] * use.T[:, :, None]
+        z = Q @ together(np.ones(n))[0]  # all alike, then each as much as it adds to the sum where that comes to T
+        z = z * passes(np.abs(z)[None])[1, 0]
+        axes[n] = together(value(np.abs(z)) * z / np.maximum(z * z, 1e-12))
+        often, far = passes(np.abs(np.vstack([C, Q @ axes[n, 0]])))
+        often, far = np.exp(often - often.max()), np.maximum(far, 1.0)
+        often /= often.sum()
+        until, rank = np.cumsum(often), np.r_[dn, dn[0]]
+        thin = (1.0 - EVERYWHERE) * often / far ** rank
         with np.errstate(over="ignore"):
-            key = np.uint64(seed) + (ident[g].astype(np.uint64) * np.uint64(ndir) + np.arange(ndir, dtype=np.uint64)) * np.uint64(2 * N * q + 2)
-            U = np.stack([np.sqrt(-2.0 * np.log(_unit(key + np.uint64(2 * i)))) * np.cos(2.0 * math.pi * _unit(key + np.uint64(2 * i + 1))) for i in range(n * q)], axis=1).reshape(ndir, q, n) * use
-            pick = _unit(key + np.uint64(2 * N * q)) * 2.0
-        c = np.minimum(((np.maximum(pick, 1.0) - 1.0) * n).astype(int), n - 1)
-        ax = Q[c]
-        U = np.where((pick >= 1.0)[:, None, None] & use[:, c].T[:, :, None], U + 3.0 * np.einsum("hqn,hn->hq", U, ax)[:, :, None] * ax[:, None], U)
-        U /= np.sqrt(np.sum(U ** 2, axis=(1, 2)))[:, None, None]
-        p2 = np.sum((U @ Q.T) ** 2 * use, axis=1)
-        den = 0.5 + (0.5 / n / 4.0 ** dn * (1.0 - p2 * (1.0 - 1.0 / 16.0)) ** (-0.5 * M)).sum(1)
-        x = np.minimum(np.sqrt(p2)[:, :, None] * RADII[None, None] * ((len(pos) - 1) / ZMAX), len(pos) - 1.000001)
-        i_x = x.astype(int)
-        zp = pos[i_x] + (x - i_x) * (pos[i_x + 1] - pos[i_x])
-        zi = np.minimum(zp.astype(int), Z - 2)
-        zf = zp - zi
-        re_g = np.stack([rE[i][row[g, i]] for i in on])  # (n, Z)
-        vals = re_g[np.arange(n)[None, :, None], zi] + zf * (re_g[np.arange(n)[None, :, None], zi + 1] - re_g[np.arange(n)[None, :, None], zi])
-        s = np.sum(vals * vals, axis=1)  # (ndir, R)
-        tg = float(T_obs[g])
-        w = 1.0 / (den * ndir)
-        p_acc = 0.0
-        for h in range(ndir):
-            sh = s[h]
-            if tg <= sh[0]:
-                lp = 0.0
-            elif tg >= sh[-1]:
-                lp = float(ls[-1])
-            else:
-                lp = float(np.interp(tg, sh, ls))
-            p_acc += float(w[h]) * math.exp(lp)
-        out[g] = min(max(p_acc, 1e-300), 1.0)
+            start = np.uint64(np.int64(seed)) + _mix(np.atleast_1d(ident[g]).astype(np.uint64))[0]
+        total, squares, drawn = 0.0, 0.0, 0
+        while True:
+            with np.errstate(over="ignore"):
+                key = start + np.arange(drawn, drawn + ndir, dtype=np.uint64) * np.uint64(2 * N * q + 2)
+                U = np.stack([np.sqrt(-2.0 * np.log(_unit(key + np.uint64(2 * i)))) * np.cos(2.0 * math.pi * _unit(key + np.uint64(2 * i + 1))) for i in range(n * q)], axis=1).reshape(ndir, q, n) * use
+                pick = (np.arange(ndir) + _unit(key + np.uint64(2 * N * q))) / ndir
+            k = np.minimum(np.searchsorted(until, (pick - EVERYWHERE) / (1.0 - EVERYWHERE), side="right"), n)
+            along = np.einsum("hqn,hqn->hq", U, axes[k])[:, :, None] * axes[k]
+            U = U + np.where(pick >= EVERYWHERE, far[k] - 1.0, 0.0)[:, None, None] * along
+            U /= np.sqrt(np.sum(U ** 2, axis=(1, 2)))[:, None, None]
+            near = np.sum(np.einsum("hqn,kqn->hkq", U, axes) ** 2, axis=2)
+            v = np.exp(passes(np.sqrt(near[:, :n]))[0]) / (EVERYWHERE + np.sum(thin * (1.0 - near * (1.0 - 1.0 / far ** 2)) ** (-0.5 * M), axis=1))
+            total, squares, drawn = total + float(np.sum(v)), squares + float(np.sum(v * v)), drawn + ndir
+            p = total / drawn
+            if not (squares / drawn - p * p) / drawn > ENOUGH ** 2 * p * p:
+                break
+        out[g] = min(max(p, 1e-300), 1.0)
     return out
 
 
 def summed_pvalues(nodes, G, *, directions=64, seed=0, backend="auto"):
-    """Evidence summed over nodes and its per-gene exact correlated null p-value, for genes 0..G-1 (zero cross-gene pooling!)."""
+    """Evidence summed over nodes, and per gene the p-value of a change in any node under noise that donors share, for genes 0..G-1 (zero cross-gene pooling!)."""
     nodes = sorted(nodes, key=lambda n: (-n["q"], n["molecules"].sum(), n["evidence"].sum()))
     N, Z = len(nodes), len(NOISE)
     dims = np.array([n["q"] for n in nodes], dtype=np.int64)
@@ -2042,10 +2156,14 @@ def summed_pvalues(nodes, G, *, directions=64, seed=0, backend="auto"):
             rE.append(table)
             local = np.flatnonzero(cnt[ix] >= 2)
             row[place[ix[local]], i] = local
-        share_m, t_m = (np.ascontiguousarray(a[multi]) for a in (share, T))
+        share_m = np.ascontiguousarray(share[multi])
         sz_m = np.log(np.maximum(size[multi], 1e-300))
         ident = np.round((sz_m - np.median(sz_m)) * 1e6).astype(np.int64)
-        p[multi] = _sum_own(rE, row, share_m, dims, noise_correlation(nodes, G, _lib(backend)), ident, t_m, directions, seed, _lib(backend))
+        # Two questions with powers that complement each other: do states change together (their plain sum), does one change against what its donors do elsewhere (the sum of independent scores)
+        lib = _lib(backend)
+        corr, donors = noise_correlation(nodes, G, lib)
+        asked = [_sum_own(rE, row, share_m, dims, c, ident, np.ascontiguousarray(v), directions, seed, lib) for c, v in zip((corr, None), _summed_scores(nodes, row, share_m, donors, rE, lib))]
+        p[multi] = _either(asked, np.ones((2, len(multi)), dtype=bool))
     return T, p
 
 def standard_average(nodes, share, D, G, lib):
@@ -2080,6 +2198,16 @@ def standard_average(nodes, share, D, G, lib):
 # ---------------------------------------------------------------------------
 # 0/1 detections
 # ---------------------------------------------------------------------------
+def _gram(X, w, lib):
+    """Information of every gene: sum over donors of X_i w X_j, (G, p, p). w: donors x genes."""
+    if lib is None:
+        return np.einsum("di,dg,dj->gij", X, w, X)
+    X, w = np.ascontiguousarray(X, dtype=np.float64), np.ascontiguousarray(w, dtype=np.float64)
+    F = np.empty((w.shape[1], X.shape[1], X.shape[1]))
+    lib.law_gram_c(*w.shape, X.shape[1], _ptr(X), _ptr(w), _ptr(F))
+    return F
+
+
 def _depth_bins(n):
     """Cells grouped by their number of detected genes, in steps of 5%."""
     x = np.log(n)
@@ -2089,7 +2217,7 @@ def _depth_bins(n):
     return inv.ravel(), np.bincount(inv.ravel(), weights=n) / np.bincount(inv.ravel()), len(u)
 
 
-def detection_counts(n, donor, C, X):
+def detection_counts(n, donor, C, X, lib=None):
     """Detections of one state as counts for the count model.
 
     A cell of depth l shows a gene of rate r with probability 1 - exp(-l r). Depth comes from the cell's number of detected genes under one rate
@@ -2129,8 +2257,14 @@ def detection_counts(n, donor, C, X):
 
     p = X.shape[1]
     h = p / (2.0 * D)  # half a detected and half an undetected cell per coefficient, spread over the donors
-    y = (C + h) * (cells / (cells + 2.0 * h))[:, None]
-    coef = np.linalg.pinv(X) @ np.repeat(np.log(np.maximum(y.sum(axis=0), 1e-300) / float(cells @ np.exp(depth)))[None], D, axis=0)
+    part = cells / (cells + 2.0 * h)
+    coef = np.linalg.pinv(X) @ np.repeat(np.log(np.maximum(np.einsum("dg,d->g", C, part) + h * part.sum(), 1e-300) / float(cells @ np.exp(depth)))[None], D, axis=0)
+    if lib is not None:
+        tab, first, x, seen = (np.ascontiguousarray(a, dtype=np.float64) for a in (np.stack([lmu.T, lsl.T, lva.T]), coef, X, C))
+        count, off = np.empty((D, G)), np.empty((D, G))
+        lib.law_detect_c(D, G, p, _ptr(x), _ptr(seen), h, _ptr(part), len(eta), _ptr(eta), _ptr(tab), _ptr(first), _ptr(count), _ptr(off))
+        return count, off, depth
+    y = (C + h) * part[:, None]
     for _ in range(100):
         mu, sl, va = at(X @ coef)
         w = sl / np.maximum(va, 1e-300)
@@ -2448,7 +2582,7 @@ def _read(st, k, there, genes, rows, inv, head, X, off, wt, copies, cells, sprea
         full[rows] = X[inv]
         rest = np.setdiff1d(np.arange(there.size), rows)  # samples outside this comparison keep levels of their own
         full = np.column_stack([full, np.eye(there.size)[:, rest]])
-        C, o, dep = (a[rows] for a in detection_counts(n[c], where[donor[c]], np.asarray(st["C"][k], dtype=np.float64)[np.ix_(there, genes)], full))
+        C, o, dep = (a[rows] for a in detection_counts(n[c], where[donor[c]], np.asarray(st["C"][k], dtype=np.float64)[np.ix_(there, genes)], full, lib))
         L, pc, o, w = np.ones(rows.size), None, o if off is None else o + off[np.ix_(at, genes)], None if wt is None else wt[np.ix_(at, genes)]
     if len(head) < len(rows):
         C, pc = C.dense() if isinstance(C, Counts) else C, np.log1p(np.outer(*pc)) if isinstance(pc, tuple) else pc
@@ -2556,11 +2690,8 @@ def infer(st, states, X0, X1, *, block=None, off=None, wt=None, delta=0.0, cells
             return node
         size = np.exp(node["log_size"])
         node["rate"] = node["molecules"] / np.maximum(np.full(keep.size, size.sum()) if o is None else size @ np.exp(o[:, keep]), 1e-300)
-        held = None if cells is None else (C.take(keep).dense().astype(np.float32), o[:, keep].astype(np.float32))  # detections are costly to turn into counts a second time
 
         def again():
-            if held is not None:
-                return Counts(held[0]), np.ascontiguousarray(held[1], dtype=np.float64)
             C, _, o, *_ = read(brief=True)
             return C.take(keep), None if o is None else np.ascontiguousarray(o[:, keep])
 
