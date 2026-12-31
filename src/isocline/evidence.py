@@ -998,32 +998,6 @@ def _shapes(A, x, like, lib, tol=1e-6):
     return rho_mix, window, _expected(A, x, rho_mix)
 
 
-def _core_excess(b, v):
-    """How much the scores of unchanged genes scatter around their common zero beyond their own variances v, read off the core of their distribution (an empirical null).
-
-    Most genes do not change, so the shortest interval that holds half of the unchanged ones ends at their quartiles, wherever the changed ones lie. For one tested
-    coefficient the share of unchanged genes is what lies evenly around the shortest half of all genes, at least half; for several, distances from the present zero are used
-    and the share is taken to be a half. Without excess, or where the core is narrower than its errors allow, zero. Scores and their variances hold near the zero they are taken at."""
-    ok = np.all(np.isfinite(b), axis=1) & np.isfinite(v) & (v > 0.0)
-    b, v = b[ok], v[ok]
-    n, q = b.shape
-    if n == 0:
-        return 0.0
-    if q == 1:
-        order = np.lexsort((v, b[:, 0]))
-        at, var = b[order, 0], v[order]
-        shortest = lambda k: int(np.argmin(at[k - 1:] - at[:n - k + 1]))
-        half = n // 2 + 1
-        even = max(n - abs(n - half - 2 * shortest(half)), 0.5 * n)
-        k = min(int(0.5 * even) + 1, n)
-        i = shortest(k)
-        core, var = 0.5 * (at[i + k - 1] - at[i]) / special.ndtri(0.75), var[i:i + k]
-        return max(float(core * core - np.median(var)), 0.0)
-    far = np.sum(b ** 2, axis=1)
-    order = np.lexsort((v, far))[:n // 4 + 1]
-    return max(float(far[order[-1]] / special.chdtri(q, 0.5) - np.median(v[order])), 0.0)
-
-
 def _zero(b, var, far, E, s2, lib):
     """Zero of a contrast: the most likely centre of the effects b (genes x coefficients), var their variance, if they are normal around it with variances s2 in units of the donor variance and
     unknown shares, reached uphill from 0. far: how far every gene is from 0 (see Fits.scores); from there distances change as those of normal numbers. Where many genes do not change,
@@ -1848,12 +1822,6 @@ def fit_node(C, LL, X, q=1, *, keep=None, off=None, pc=None, wt=None, sizes=True
         E_zero = np.maximum(E, np.maximum(var, 1e-2))
         sb0, sv0, sf0 = fits.scores(E)
 
-        def blurred(b, v, far):
-            """Where the zero lies is asked of all genes alike once their errors are smaller than what unchanged genes differ by: a few genes with most of the molecules do not set it.
-            Asked anew at every zero: away from it, scores of genes with few molecules scatter more than their variances say."""
-            t = v + _core_excess(b, v)
-            return b, t, far * (v / np.maximum(t, 1e-300))
-
         def _zero_ll(c_try):
             t_m = sv0[:, None] + s2[None] * E_zero[:, None]
             r2_m = np.maximum(sf0 * sv0 + np.sum(c_try * (c_try - 2.0 * sb0), axis=1), 0.0)
@@ -1873,7 +1841,7 @@ def fit_node(C, LL, X, q=1, *, keep=None, off=None, pc=None, wt=None, sizes=True
             coef[:, -q:] -= centre
             if step and np.max(np.abs(centre)) < small:
                 break
-            score = blurred(*((sb0, sv0, sf0) if not step and not centre.any() else fits.scores(E)))
+            score = (sb0, sv0, sf0) if not step and not centre.any() else fits.scores(E)
             centre = _zero(*score, E_zero, s2, lib)
             centre /= max(1.0, np.max(np.abs(X1 @ centre)))  # no donor by more than one log unit at a time: scores are straight lines, rates are not
     # log rate of a gene in a typical donor

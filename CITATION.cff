@@ -2,8 +2,8 @@ cff-version: 1.2.0
 message: "If you use Isocline in your work, please cite it using these metadata."
 title: "Isocline: donor-replicated differential expression for single-cell and bulk RNA-seq"
 type: software
-version: "1.5.0"
-date-released: "2026-12-30"
+version: "1.5.1"
+date-released: "2026-12-31"
 license: MIT
 repository-code: "https://github.com/openevidence/isocline"
 url: "https://github.com/openevidence/isocline"

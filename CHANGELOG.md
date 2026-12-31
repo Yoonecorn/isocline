@@ -1,5 +1,30 @@
 # Changelog
 
+## [1.5.1] — 2026-12-31
+
+Compared with 1.5.0 on identical Google Cloud machines (16 vCPUs), one workload per machine.
+
+### Fixed
+- **Many genes changing in the same direction no longer move the common zero as they did in 1.5.0.** 1.5.0 added a rule that gave all genes a similar say in where "no change" lies. It mistook unequal precision between genes for real scatter, and then let a large one-way shift pull the zero along. The rule is removed, and the zero is found as in 1.4.0. In simulated bulk data (10,000 genes, median count 25, all changed genes up 2.7-fold, six datasets per row), at a false-discovery target of 5%:
+
+| Genes up | Samples per group | False share, 1.4.0 | 1.5.0 | 1.5.1 |
+|---:|---:|---:|---:|---:|
+| 10% | 6 | 3.4% | 3.7% | 3.4% |
+| 25% | 3 | 3.4% | 7.0% | 3.4% |
+| 25% | 6 | 3.3% | 7.7% | 3.3% |
+| 40% | 6 | 5.2% | 31.8% | 5.2% |
+| 40% | 12 | 3.3% | 7.1% | 3.3% |
+
+  The 1.5.0 release notes said that 1.4.0 had the same limit. That was wrong: 1.5.0 was much worse.
+
+### What this gives back
+- Gains that 1.5.0 reported from the removed rule return to about their 1.4.0 values: Schurch yeast AUROC 0.935 to 0.924 (1.4.0: 0.924), paired Airway discoveries 4,227 to 4,147 (1.4.0: 4,148), draws ranked above `limma-voom` 107 to 81 of 148 (1.4.0: 81), and mean top-500 agreement with `edgeR-QLF` 0.5718 to 0.5677 (1.4.0: 0.5677).
+- Schurch recall is 0.781, slightly below 1.4.0 (0.785), at a false-discovery proportion of 2.8% (1.4.0: 2.9%). Mouse-muscle discoveries are 974 (1.4.0: 1,018).
+
+### Kept from 1.5.0
+- The uncertainty of the zero in single-contrast p-values: on SEQC genes with TaqMan truth, AUROC is 0.941 with a false-discovery proportion of 5.2% (1.5.0: 0.948 and 4.8%; 1.4.0: 0.919 and 10.3%).
+- `lfc_threshold` that starts where the plain test is, replication across three or more studies in `meta_de`, and the speed and memory of 1.5.0 (500,000 cells and six covariates in 156.3 s, 1.5.0: 156.9 s).
+
 ## [1.5.0] — 2026-12-30
 
 Compared with 1.4.0 on identical Google Cloud c3d-highmem-16 machines (16 vCPUs), one workload per machine. Absolute times are longer than those listed under 1.4.0, which were taken on a larger machine; only the paired numbers here are comparable.
