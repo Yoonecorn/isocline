@@ -117,6 +117,7 @@ class _Squares:
     def __init__(self, Y, donor_idx, stratum_idx, ell, shape, chunk_size, backend, packed=None):
         self.Y, self.donor, self.state, self.ell, self.shape, self.chunk, self.backend = Y, donor_idx, stratum_idx, ell, shape, chunk_size, backend
         self.first, self.held, self.packed = 0, None, packed
+        self.in_memory = packed is None and sp.issparse(Y)
         self._idx_built = False
         self._st_ptr = self._st_rows = self._donor_i32 = self._state_i32 = self._ell_f64 = self._csr_fast = None
 
@@ -141,6 +142,12 @@ class _Squares:
                 self._state_i32 = st32
                 self._ell_f64 = np.ascontiguousarray(self.ell, dtype=np.float64)
                 self._csr_fast = self.Y if self.Y.data.dtype in (np.float32, np.float64) else self.Y.astype(np.float64)
+
+    def release(self, k=None):
+        """Forget what was added up for state k (None: whatever is held). States are added up in blocks: a block stays until its last state is done with."""
+        if k is None or self.held is None or k == self.first + len(self.held[0]) - 1:
+            self.held = self._reuse_buf = None
+            self.first = -1
 
     def __call__(self, k):
         K, D, G = self.shape
@@ -386,6 +393,10 @@ class OrderedCells(_Squares):
             st['squares'] = self
         return st
 
+    def release(self, k=None):
+        if k is None or k == self.which:
+            self.cache = self.which = None
+
     def __call__(self,k):
         if not 0<=k<self.K:raise IndexError('Invalid state.')
         if self.which==k:return self.cache
@@ -408,6 +419,11 @@ class _StatePlanes:
         self.cells, self.lib = cells, lib
         self.shape = cells.K, cells.D, cells.G
         self.plane = self.which = None
+
+    def release(self, k=None):
+        """Forget state k (None: whatever is held); it is rebuilt when asked for."""
+        if k is None or k == self.which:
+            self.plane = self.which = None
 
     def __getitem__(self, k):
         K, D, G = self.shape

@@ -18,6 +18,7 @@ from types import SimpleNamespace
 
 import numpy as np
 import pandas as pd
+from scipy import special
 from scipy import sparse, stats
 
 from .api import IsoclineResult, _resolve_adata_layer, _stat_from_pval_and_wald, de
@@ -210,17 +211,26 @@ def _combine(fits: dict[str, IsoclineResult]) -> pd.DataFrame:
     re_p[active] = np.clip(2.0 * stats.norm.sf(np.abs(re_b[active]) / np.maximum(re_se[active], 1e-300)), 0.0, 1.0)
     re_p[j[single]] = p[single]
 
-    # 4. Signed directional partial-conjunction p-value (at least 2 studies in the SAME direction!)
-    p_pos = np.where(b > 0.0, 0.5 * p, np.where(b < 0.0, 1.0 - 0.5 * p, 0.5))
-    p_neg = np.where(b < 0.0, 0.5 * p, np.where(b > 0.0, 1.0 - 0.5 * p, 0.5))
+    # 4. Signed directional partial-conjunction p-value (Benjamini-Heller 2008 Fisher r=2/k):
+    #    Drop the single smallest one-sided p-value per direction and combine the remaining (k - 1)
+    #    one-sided p-values via Fisher's chi2_{2(k-1)} survival. At k == 2 this reduces identically
+    #    to the 2nd-smallest directional p-value; at k >= 3 it recovers shared signals across >= 2
+    #    studies without letting a single-study spike or opposite-sign pair pass.
+    p_pos = np.clip(np.where(b > 0.0, 0.5 * p, np.where(b < 0.0, 1.0 - 0.5 * p, 0.5)), 1e-300, 1.0)
+    p_neg = np.clip(np.where(b < 0.0, 0.5 * p, np.where(b > 0.0, 1.0 - 0.5 * p, 0.5)), 1e-300, 1.0)
     rep = np.full(g, np.nan)
     if np.any(repeated):
-        ends = np.cumsum(times)
-        idx2 = ends[repeated] - times[repeated] + 1
+        starts = np.cumsum(times) - times
+        idx1 = starts[repeated]
         ord_pos = np.lexsort((p_pos, j))
         ord_neg = np.lexsort((p_neg, j))
-        r_pos = np.minimum(1.0, (times[repeated] - 1.0) * p_pos[ord_pos[idx2]])
-        r_neg = np.minimum(1.0, (times[repeated] - 1.0) * p_neg[ord_neg[idx2]])
+        f_pos_all = total(-2.0 * np.log(p_pos))[repeated]
+        f_neg_all = total(-2.0 * np.log(p_neg))[repeated]
+        f_pos_rem = np.maximum(f_pos_all - (-2.0 * np.log(p_pos[ord_pos[idx1]])), 0.0)
+        f_neg_rem = np.maximum(f_neg_all - (-2.0 * np.log(p_neg[ord_neg[idx1]])), 0.0)
+        df_rem = 2.0 * (times[repeated] - 1.0)
+        r_pos = special.chdtrc(df_rem, f_pos_rem)
+        r_neg = special.chdtrc(df_rem, f_neg_rem)
         rep[repeated] = np.minimum(1.0, 2.0 * np.minimum(r_pos, r_neg))
 
     pos = total((b > 0.0).astype(np.float64)).astype(int)

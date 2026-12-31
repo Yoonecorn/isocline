@@ -128,7 +128,11 @@ static inline int env_omp_threads() {
     return 0;
 }
 
+// Threads for native calls made by one calling thread: where several fit side by side, each gets its share. No process-wide setting changes, and it ends with the caller.
+static thread_local int t_thread_share = 0;
+
 static inline int active_workers() {
+    if (t_thread_share >= 1) return t_thread_share;
     const int ov = g_thread_override.load(std::memory_order_relaxed);
     if (ov >= 1) return std::min(ov, 256);
     const int quota = detect_cpu_quota();
@@ -1125,12 +1129,12 @@ template <int N> struct Few {
     LAW_MEMBER V operator[](size_t i) const { return v[i]; }
     LAW_MEMBER void set(size_t i, V x) { v[i] = x; }
 };
-template <int N> struct Hold {
+template <int N, bool Reg = (N > 0 && N <= 21)> struct Hold {
     typedef Few<N> type;
     LAW_INLINE Few<N> of(const Vec& m) { Few<N> f; for (int i = 0; i < N; ++i) f.v[i] = m[i]; return f; }
     LAW_INLINE void keep(const Few<N>& f, Vec& m) { for (int i = 0; i < N; ++i) m.set(i, f.v[i]); }
 };
-template <> struct Hold<0> {
+template <int N> struct Hold<N, false> {
     typedef Vec& type;
     LAW_INLINE Vec& of(Vec& m) { return m; }
     LAW_INLINE void keep(const Vec&, Vec&) {}
@@ -1621,12 +1625,31 @@ struct Lanes {  // W genes at work
         const size_t t = (size_t)d * P + j;
         return compact ? get(support.x.data() + t * W) : all(X[t]);
     }
+    struct LaneView {  // one array of a common buffer, each an odd number of cache lines from the next
+        double* p = nullptr;
+        double* data() { return p; }
+        const double* data() const { return p; }
+        double& operator[](size_t i) { return p[i]; }
+        const double& operator[](size_t i) const { return p[i]; }
+    };
     const double *X, *XX, *c, *l, *wt, *pc;
-    std::vector<double> own, ph, ip, mu, iu, ww, sc, lev, u, du, pc_fac;  // (D, W)
+    std::vector<double> lane_arena_;
+    std::vector<double> u;
+    LaneView own, ph, ip, mu, iu, ww, sc, lev, du, pc_fac;  // (D, W)
     Vec be, back, g, A, F, T, Li, Mi;  // coefficients, last step, step, information (lower half, then its Cholesky factor with inverted diagonal), that factor where a gene stopped
     double gain[W], mx[W];
-    explicit Lanes(const Node& n) : D(n.D), P(n.p), Q(n.q), X(n.X.data()), XX(n.XX.data()), c(nullptr), l(nullptr), wt(nullptr), pc(nullptr), own(size()), ph(size()), ip(size()), mu(size()), iu(size()), ww(size()), sc(size()), lev(size()), u(size()), du(size()), pc_fac(size()),
-        be(P), back(P), g(P), A(low(P, 0)), F(low(P, 0)), T(P), Li(low(P, 0)), Mi(low(P, 0)) {}
+    Lanes(const Lanes&) = delete;  // the views point into this object's own buffer
+    Lanes& operator=(const Lanes&) = delete;
+    explicit Lanes(const Node& n) : D(n.D), P(n.p), Q(n.q), X(n.X.data()), XX(n.XX.data()), c(nullptr), l(nullptr), wt(nullptr), pc(nullptr),
+        lane_arena_(10 * (((size() + 7) & ~size_t(7)) | size_t(8)), 0.0), u(size()),
+        be(P), back(P), g(P), A(low(P, 0)), F(low(P, 0)), T(P), Li(low(P, 0)), Mi(low(P, 0)) {
+        const size_t st = ((size() + 7) & ~size_t(7)) | size_t(8);
+        double* base = lane_arena_.data();
+        own.p = base + 0 * st; ph.p  = base + 1 * st; ip.p     = base + 2 * st;
+        mu.p  = base + 3 * st; iu.p  = base + 4 * st; ww.p     = base + 5 * st;
+        sc.p  = base + 6 * st; lev.p = base + 7 * st; du.p     = base + 8 * st;
+        pc_fac.p = base + 9 * st;
+    }
     size_t size() const { return (size_t)D * W; }
     static size_t low(int i, int j) { return (size_t)i * (i + 1) / 2 + j; }  // place of an element in A
     // Dense retry: take these W canonical columns directly from the original
@@ -1889,7 +1912,30 @@ template <int N, bool packed> LAW_NOINLINE_SIMD void Lanes::newton(int p_, bool 
         alignas(64) double r_tile[32 * W];
         for (int d0 = 0; d0 < donors; d0 += 32) {
             const int tile_len = std::min(32, donors - d0);
-            for (int td = 0; td < tile_len; ++td) {
+            int td = 0;
+            for (; td + 2 <= tile_len; td += 2) {
+                const int d0i = d0 + td, d1i = d0i + 1;
+                const size_t o0 = (size_t)d0i * W, o1 = (size_t)d1i * W;
+                const double *x0 = xs + (size_t)d0i * wide, *x1 = xs + (size_t)d1i * wide;
+                const V f0 = get(fs + o0), w0 = get(ws + o0), uu0 = get(us + o0);
+                const V f1 = get(fs + o1), w1 = get(ws + o1), uu1 = get(us + o1);
+                V e0 = get(ls + o0) + uu0, e1 = get(ls + o1) + uu1;
+                for (int j = 0; j < p; ++j) { const V bj = b[j]; e0 += x0[j] * bj; e1 += x1[j] * bj; }
+                e0 = lesser(e0, all(40.0)); e1 = lesser(e1, all(40.0));
+                const V m0 = vexp(e0), m1 = vexp(e1);
+                const V h0 = f0 * m0, h1 = f1 * m1;
+                const V v0 = 1.0 / (1.0 + h0), v1 = 1.0 / (1.0 + h1);
+                const V wv0 = w0 * v0, wv1 = w1 * v1;
+                const V r0 = wv0 * m0 * (1.0 + 0.5 * f0 * v0 * v0 * v0 * larger(1.0 - h0, all(0.0)));
+                const V r1 = wv1 * m1 * (1.0 + 0.5 * f1 * v1 * v1 * v1 * larger(1.0 - h1, all(0.0)));
+                const V scv0 = wv0 * (get(cs + o0) - m0 + m0 * uu0 - 0.5 * h0 * v0);
+                const V scv1 = wv1 * (get(cs + o1) - m1 + m1 * uu1 - 0.5 * h1 * v1);
+                put(ms + o0, m0); put(vs + o0, v0); put(rs + o0, r0); put(r_tile + (size_t)td * W, r0);
+                put(ms + o1, m1); put(vs + o1, v1); put(rs + o1, r1); put(r_tile + (size_t)(td + 1) * W, r1);
+                if (need_lev) { put(ss + o0, scv0); put(ss + o1, scv1); }
+                else for (int j = 0; j < p; ++j) s.set(j, (s[j] + x0[j] * scv0) + x1[j] * scv1);
+            }
+            for (; td < tile_len; ++td) {
                 const int d = d0 + td;
                 const size_t o = (size_t)d * W;
                 const double* x = xs + (size_t)d * wide;
@@ -2010,26 +2056,29 @@ template <int N, bool packed> LAW_NOINLINE_SIMD void Lanes::newton(int p_, bool 
                 }
             }
             int d = 0;
-            for (; d + 8 <= donors; d += 8) {
-                const double* xx0 = xxs + (size_t)(d + 0) * tri_wide;
-                const double* xx1 = xxs + (size_t)(d + 1) * tri_wide;
-                const double* xx2 = xxs + (size_t)(d + 2) * tri_wide;
-                const double* xx3 = xxs + (size_t)(d + 3) * tri_wide;
-                const double* xx4 = xxs + (size_t)(d + 4) * tri_wide;
-                const double* xx5 = xxs + (size_t)(d + 5) * tri_wide;
-                const double* xx6 = xxs + (size_t)(d + 6) * tri_wide;
-                const double* xx7 = xxs + (size_t)(d + 7) * tri_wide;
+            for (; d + 16 <= donors; d += 16) {
+                const double* xx0  = xxs + (size_t)(d +  0) * tri_wide; const double* xx1  = xxs + (size_t)(d +  1) * tri_wide;
+                const double* xx2  = xxs + (size_t)(d +  2) * tri_wide; const double* xx3  = xxs + (size_t)(d +  3) * tri_wide;
+                const double* xx4  = xxs + (size_t)(d +  4) * tri_wide; const double* xx5  = xxs + (size_t)(d +  5) * tri_wide;
+                const double* xx6  = xxs + (size_t)(d +  6) * tri_wide; const double* xx7  = xxs + (size_t)(d +  7) * tri_wide;
+                const double* xx8  = xxs + (size_t)(d +  8) * tri_wide; const double* xx9  = xxs + (size_t)(d +  9) * tri_wide;
+                const double* xx10 = xxs + (size_t)(d + 10) * tri_wide; const double* xx11 = xxs + (size_t)(d + 11) * tri_wide;
+                const double* xx12 = xxs + (size_t)(d + 12) * tri_wide; const double* xx13 = xxs + (size_t)(d + 13) * tri_wide;
+                const double* xx14 = xxs + (size_t)(d + 14) * tri_wide; const double* xx15 = xxs + (size_t)(d + 15) * tri_wide;
                 V h0 = all(0.0), h1 = h0, h2 = h0, h3 = h0, h4 = h0, h5 = h0, h6 = h0, h7 = h0;
+                V h8 = h0, h9 = h0, h10 = h0, h11 = h0, h12 = h0, h13 = h0, h14 = h0, h15 = h0;
                 for (size_t t = 0; t < tri; ++t) {
                     const V mt = mi[t];
-                    h0 += xx0[t] * mt; h1 += xx1[t] * mt; h2 += xx2[t] * mt; h3 += xx3[t] * mt;
-                    h4 += xx4[t] * mt; h5 += xx5[t] * mt; h6 += xx6[t] * mt; h7 += xx7[t] * mt;
+                    h0  += xx0[t]  * mt; h1  += xx1[t]  * mt; h2  += xx2[t]  * mt; h3  += xx3[t]  * mt;
+                    h4  += xx4[t]  * mt; h5  += xx5[t]  * mt; h6  += xx6[t]  * mt; h7  += xx7[t]  * mt;
+                    h8  += xx8[t]  * mt; h9  += xx9[t]  * mt; h10 += xx10[t] * mt; h11 += xx11[t] * mt;
+                    h12 += xx12[t] * mt; h13 += xx13[t] * mt; h14 += xx14[t] * mt; h15 += xx15[t] * mt;
                 }
-                const V hs8[8] = {h0, h1, h2, h3, h4, h5, h6, h7};
-                for (int u = 0; u < 8; ++u) {
+                const V hs16[16] = {h0, h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11, h12, h13, h14, h15};
+                for (int u = 0; u < 16; ++u) {
                     const size_t o = (size_t)(d + u) * W;
                     const double* x = xs + (size_t)(d + u) * wide;
-                    const V h = hs8[u] * get(rs + o);
+                    const V h = hs16[u] * get(rs + o);
                     if (leverage) put(hs + o, h);
                     V y = get(ss + o);
                     if (firth) { const V v = get(vs + o); y += 0.5 * h * v * v; }
@@ -3718,12 +3767,12 @@ extern "C" ISOCLINE_API int64_t law_table_c(void* node, int N, int every, int K,
                     tail->seal(N); submit(*tail, ready);
                     tail->filled = 0; tail->f.D = 0;
                 };
-                #pragma omp for schedule(dynamic, 4) nowait
+                #pragma omp for schedule(dynamic, 1) nowait
                 for (int64_t b = 0; b < blocks; ++b) run_block(group, gather, tail, submit, flush, b);
                 flush();
             }
 #else
-            law_mt::run_workers(blocks, 4, [&](int, int, auto&& _mt_next) {
+            law_mt::run_workers(blocks, 1, [&](int, int, auto&& _mt_next) {
                 const law::ThreadNoSubnormals guard;
                 law::Grid group(n, N, H);
                 law::Revisit gather;
@@ -4419,6 +4468,52 @@ LAW_SIMD static void smyth_poe_stage3(
             out_g[k] = std::max(((1.0 - wg) * rpoe + wg * rnp_n) * rnp_mx, 1e-300);
         }
     }
+}
+
+
+extern "C" ISOCLINE_API void law_smyth_mod_prep_c(
+    int64_t G, int K,
+    const double* A, const double* bt, const double* v_cal, const double* x, const double* rho,
+    double* out_zbar_sq, double* out_iqr_diff
+) {
+    auto work = [&](int64_t g0, int64_t g1) {
+        const law::ThreadNoSubnormals guard;
+        double wp[128];
+        for (int64_t g = g0; g < g1; ++g) {
+            const double* Ag = A + (size_t)g * K;
+            const double* btg = bt + (size_t)g * K;
+            const double* vg = v_cal + (size_t)g * K;
+            const double* xg = x + (size_t)g * K;
+            const double* rg = rho + (size_t)g * K;
+            double amx = Ag[0], rsum = 0.0;
+            for (int k = 1; k < K; ++k) if (Ag[k] > amx) amx = Ag[k];
+            double wsum = 0.0;
+            for (int k = 0; k < K; ++k) {
+                const double wv = std::exp(std::max(Ag[k] - amx, -700.0)) * rg[k];
+                wp[k] = wv; wsum += wv; rsum += rg[k];
+            }
+            const double inv_w = 1.0 / std::max(wsum, 1e-300);
+            const double inv_r = 1.0 / std::max(rsum, 1e-300);
+            double cs = 0.0, acc = 0.0;
+            int idx25 = 0, idx75 = 0;
+            for (int k = 0; k < K; ++k) {
+                cs += rg[k] * inv_r;
+                if (cs < 0.25) idx25 = k + 1;
+                if (cs < 0.75) idx75 = k + 1;
+                acc += (wp[k] * inv_w) * (btg[k] / std::sqrt(std::max(vg[k], 1e-300)));
+            }
+            if (idx25 >= K) idx25 = K - 1;
+            if (idx75 >= K) idx75 = K - 1;
+            out_iqr_diff[g] = xg[idx75] - xg[idx25];
+            out_zbar_sq[g] = acc * acc;
+        }
+    };
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(static) num_threads(iso_rt::active_workers())
+    for (int64_t g0 = 0; g0 < G; g0 += 256) work(g0, std::min<int64_t>(g0 + 256, G));
+#else
+    law_mt::run_chunks(G, 256, work);
+#endif
 }
 
 extern "C" ISOCLINE_API void law_smyth_poe_c(
@@ -5180,6 +5275,8 @@ extern "C" ISOCLINE_API int pql_workers_c() {
     iso_rt::sync_openmp_default();
     return iso_rt::active_workers();
 }
+
+extern "C" ISOCLINE_API void law_share_threads_c(int n) { iso_rt::t_thread_share = n > 0 ? std::min(n, 256) : 0; }
 
 extern "C" ISOCLINE_API int law_set_threads_c(int n) {
     const int prev = iso_rt::g_thread_override.exchange(n > 0 ? std::min(n, 256) : 0, std::memory_order_relaxed);
@@ -7661,9 +7758,10 @@ template<bool paired, bool finished> struct RobustGene {
         }
         return b.inverse(r.p);
     }
-    void first(RobustWork& b, double* votes, int64_t* counts) const {
+    void first(RobustWork& b, double* votes, int64_t* counts, double* f_save) const {
         r.R[g] = 1.; r.ok[g] = 0;
         if (!prepare<false>(b)) return;
+        if (f_save) std::copy_n(b.F.data(), (size_t)r.p * (size_t)r.p, f_save);
         const int p = r.p, q = r.q;
         double model = 0., seen = 0., robust = 0.;
         for (int i = p - q; i < p; ++i) model += b.F[(size_t)i * p + i];
@@ -7691,12 +7789,20 @@ template<bool paired, bool finished> struct RobustGene {
         }
     }
     // After all donor scales are known, the trace square needs F again.
-    // Recreate it from w, never a G-by-p-by-p cache or a second mode fit.
-    void last(RobustWork& b, const double* scale) const {
+    // Copy it back where the first pass saved it (p * p <= D, so the copies stay below one G-by-D array); otherwise recreate it from w.
+    void last(RobustWork& b, const double* scale, const double* f_save) const {
         const int p = r.p;
         const double maximum = (double)std::max(r.D - p, 1);
         r.nu[g] = maximum;
-        if (!r.ok[g] || !prepare<true>(b)) return;
+        if (!r.ok[g]) return;
+        if constexpr (finished) {
+            if (f_save) {
+                std::copy_n(f_save, (size_t)p * (size_t)p, b.F.data());
+                for (int j = 0; j < rows; ++j) b.w[j] = saved[j];
+            } else if (!prepare<true>(b)) return;
+        } else {
+            if (!prepare<true>(b)) return;
+        }
         std::fill(b.M.begin(), b.M.end(), 0.);
         double tr = 0., diag = 0.;
         for (int j = 0; j < rows; ++j) {
@@ -7717,6 +7823,9 @@ template<bool paired, bool finished> static void robust(const Robust& r) {
     const int D = r.D;
     const int64_t G = r.G, blocks = std::min<int64_t>(G, 64);
     const bool need_fwl = (!paired) && (r.fwl != nullptr);
+    const size_t pp = (size_t)r.p * (size_t)r.p;
+    const bool cache_f = finished && (pp <= (size_t)D);
+    std::vector<double> f_cache(cache_f ? (size_t)G * pp : 0);
     std::vector<double> scale(D), votes((size_t)blocks * D, 0.);
     std::vector<int64_t> counts((size_t)blocks * D, 0);
 #ifdef _OPENMP
@@ -7724,11 +7833,10 @@ template<bool paired, bool finished> static void robust(const Robust& r) {
     {
         const ThreadNoSubnormals guard;
         RobustWork b(D, r.p, r.q, need_fwl);
-        // Logical blocks and order within each donor do not depend on team size.
         #pragma omp for schedule(dynamic, 1)
         for (int64_t t = 0; t < blocks; ++t) {
             for (int64_t g = t * G / blocks; g < (t + 1) * G / blocks; ++g)
-                RobustGene<paired, finished>(r, g).first(b, votes.data() + t * D, counts.data() + t * D);
+                RobustGene<paired, finished>(r, g).first(b, votes.data() + t * D, counts.data() + t * D, cache_f ? &f_cache[(size_t)g * pp] : nullptr);
         }
     }
 #else
@@ -7741,7 +7849,7 @@ template<bool paired, bool finished> static void robust(const Robust& r) {
                 const int64_t t = next_blk.fetch_add(1, std::memory_order_relaxed);
                 if (t >= blocks) break;
                 for (int64_t g = t * G / blocks; g < (t + 1) * G / blocks; ++g)
-                    RobustGene<paired, finished>(r, g).first(b, votes.data() + t * D, counts.data() + t * D);
+                    RobustGene<paired, finished>(r, g).first(b, votes.data() + t * D, counts.data() + t * D, cache_f ? &f_cache[(size_t)g * pp] : nullptr);
             }
         });
     }
@@ -7758,25 +7866,46 @@ template<bool paired, bool finished> static void robust(const Robust& r) {
         const ThreadNoSubnormals guard;
         RobustWork b(D, r.p, r.q, false);
         #pragma omp for schedule(static)
-        for (int64_t g = 0; g < G; ++g) RobustGene<paired, finished>(r, g).last(b, scale.data());
+        for (int64_t g = 0; g < G; ++g) RobustGene<paired, finished>(r, g).last(b, scale.data(), cache_f ? &f_cache[(size_t)g * pp] : nullptr);
     }
 #else
     law_mt::run_workers(G, 1, [&](int tid, int nt, auto&&) {
         const ThreadNoSubnormals guard;
         RobustWork b(D, r.p, r.q, false);
         const int64_t g0 = ((int64_t)tid * G) / nt, g1 = ((int64_t)(tid + 1) * G) / nt;
-        for (int64_t g = g0; g < g1; ++g) RobustGene<paired, finished>(r, g).last(b, scale.data());
+        for (int64_t g = g0; g < g1; ++g) RobustGene<paired, finished>(r, g).last(b, scale.data(), cache_f ? &f_cache[(size_t)g * pp] : nullptr);
     });
 #endif
 }
 }  // namespace law
 
+// Gives buffers that no fit is using back to the system. Changes no result. Where a sanitizer owns malloc, the arenas of glibc were never set up and must not be trimmed.
+#if defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#define ISOCLINE_ASAN 1
+#endif
+#endif
+#if defined(__GLIBC__) && !defined(__SANITIZE_ADDRESS__) && !defined(ISOCLINE_ASAN)
+#define ISOCLINE_TRIM 1
+extern "C" int malloc_trim(size_t) noexcept;
+#endif
+extern "C" ISOCLINE_API void law_arena_trim_c() {
+    law::arena_trim_internal();
+#ifdef ISOCLINE_TRIM
+    static std::mutex one_at_a_time;
+    std::lock_guard<std::mutex> lk(one_at_a_time);
+    (void)malloc_trim(0);
+#endif
+}
+
 // A view into private scratch, only between the last fit and final calibration.
 // The caller can expand unrounded log(1 + rho * psi) straight into it, G by D.
 extern "C" ISOCLINE_API double* law_final_cells_c(void* ptr) {
     auto& n = *static_cast<law::Node*>(ptr);
+    { std::vector<law::GWBlock>().swap(n.gw_blocks); n.gw_valid = false; }
+    { std::vector<law::Look>().swap(n.look_cache); n.look_valid = false; }
     if (n.pc.empty() && !n.psi_g.empty()) {
-        try { n.pc.make((size_t)n.G * n.D); } catch (const std::bad_alloc&) { return nullptr; }
+        try { n.pc.make(std::max<size_t>((size_t)n.G * n.D, n.size())); } catch (const std::bad_alloc&) { return nullptr; }
     }
     return n.pc.empty() ? nullptr : &n.pc[0];
 }
@@ -7787,6 +7916,7 @@ extern "C" ISOCLINE_API void law_final_cr2_c(void* ptr, int64_t span, const int6
     double* R, double* nu, uint8_t* ok, double* fwl_out) {
     auto& n = *static_cast<law::Node*>(ptr);
     { std::vector<law::GWBlock>().swap(n.gw_blocks); n.gw_valid = false; }
+    { std::vector<law::Look>().swap(n.look_cache); n.look_valid = false; }
     const law::Robust r{n.D, n.p, n.q, n.G, span, nullptr, LL, n.X.data(), coef, E, off, pc, wt, nullptr, at, &n, R, nu, ok, fwl_out};
     if (n.pairs.empty()) law::robust<false, true>(r);
     else law::robust<true, true>(r);

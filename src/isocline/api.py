@@ -377,7 +377,7 @@ def _abundance_summary(st, states, Y=None, *, gamma=None):
     L_d = np.zeros(D, dtype=np.float64)
     for k in states:
         ki = int(k)
-        C_d += np.asarray(st["C"][ki], dtype=np.float64)
+        C_d += st["C"][ki]
         L_d += L_mat[ki]
     active = L_d > 0.0
     G = C_d.shape[1]
@@ -388,16 +388,19 @@ def _abundance_summary(st, states, Y=None, *, gamma=None):
             "pct_expressed": np.zeros(G, dtype=np.float64),
             "n_donors_detected": np.zeros(G, dtype=np.int64),
         }
-    C_a, L_a = C_d[active], L_d[active]
+    L_a = L_d[active]
     if gamma is not None and len(gamma) == len(L_d):
         sf = np.exp(np.asarray(gamma, dtype=np.float64)[active]) * (L_a / max(float(np.mean(L_a)), 1e-300))
     else:
         sf = L_a / max(float(np.mean(L_a)), 1e-300)
     sf = np.maximum(sf, 1e-300)
-    base_mean = np.mean(C_a / sf[:, None], axis=0)
-    cpm = C_a * (1e6 / np.maximum(L_a[:, None], 1e-300))
-    ave_expr = np.mean(np.log2(cpm + 0.5), axis=0)
-    n_don_det = np.sum(C_a > 0.0, axis=0).astype(np.int64)
+    base_mean, ave_expr, n_don_det = np.zeros(G), np.zeros(G), np.zeros(G, dtype=np.int64)
+    for d, size, per_million in zip(np.flatnonzero(active), sf, 1e6 / np.maximum(L_a, 1e-300)):  # one donor after the other: no further donors x genes arrays
+        base_mean += C_d[d] / size
+        ave_expr += np.log2(C_d[d] * per_million + 0.5)
+        n_don_det += C_d[d] > 0.0
+    base_mean /= len(L_a)
+    ave_expr /= len(L_a)
     if Y is not None and Y.shape[0] > 0:
         N = int(Y.shape[0])
         _SLICE_NNZ = 1_000_000  # <= 8 MiB temp int64 cast in np.bincount (zero peak-RSS spike!)
@@ -458,7 +461,7 @@ def _abundance_summary(st, states, Y=None, *, gamma=None):
                     nnz_g += np.sum(np.asarray(blk) > 0.0, axis=0)
             pct = nnz_g.astype(np.float64) / float(N)
     else:
-        pct = np.mean(C_a > 0.0, axis=0).astype(np.float64)
+        pct = n_don_det / len(L_a)
     return {
         "baseMean": base_mean,
         "AveExpr": ave_expr,
@@ -1021,6 +1024,8 @@ def _de(adata, Y, donor_key, formula, contrast, basis, strata_key, donor_metadat
 
     cells = (strata, donor_idx, st["ell"]) if binary and N > D else None
     r = _test(st, states, X0, X1, block_id, off, wt, lfc_threshold, cells, b)
+    r["nodes"].clear()  # the tables of every state: nothing below reads them
+    _ev.release_scratch(_ev._lib(b))
     spread = _spread(st, states, X0, X1, block_id, wt, r["gene"]["tested"], binary, b)
     per_state = {}
     if mode not in ("bulk_unified", "global_pseudobulk"):

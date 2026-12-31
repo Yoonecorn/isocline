@@ -1,7 +1,5 @@
 # Isocline
 
-Part of [Panbiota](https://github.com/openevidence/panbiota) — OpenEvidence's open-source computational biology stack.
-
 https://github.com/user-attachments/assets/42aa9c49-63d6-4386-b755-67e4f73e2cb3
 
 **Donor-replicated differential expression for single-cell and bulk RNA-seq with nothing to tune.**
@@ -59,11 +57,11 @@ meta_res = isocline.meta_de([res_study_1, res_study_2])
 
 ## Why Use Isocline
 
-- **Calibrated when per-cell tests fail:** Models each donor as an independent replicate with empirical-Bayes variance calibration, staying near the nominal error rate across real donor shuffles, library-size shifts, and skewed covariates (zero false calls across six of nine null suites in the figure above, including age-stratified mouse-muscle shuffles and 60 heavy-tailed small-sample runs; pancreas donor shuffles average 0.25 calls and human gut shuffles with missing stromal cells average 0.8 calls).
-- **Strong ranking across single-cell and bulk data:** Reaches 0.568 mean top-500 agreement with pseudobulk `edgeR-QLF` across five real multi-donor single-cell cohorts (0.593 on the cell-state average), 0.930 AUPRC (0.0% FDP) on simulated multi-donor cells, and beats `limma-voom` across small and full bulk cohorts (0.587 vs 0.583 AUPRC in 18 of 24 draws; 0.680 vs 0.675 in 81 of 148 draws).
+- **Calibrated when per-cell tests fail:** Models each donor as an independent replicate with empirical-Bayes variance calibration, staying near the nominal error rate across real donor shuffles, library-size shifts, and skewed covariates (zero false calls across six of nine null suites in the figure above, including age-stratified mouse-muscle shuffles and 60 heavy-tailed small-sample runs; pancreas donor shuffles average 0.21 calls and human gut shuffles with missing stromal cells average 0.75 calls).
+- **Strong ranking across single-cell and bulk data:** Reaches 0.572 mean top-500 agreement with pseudobulk `edgeR-QLF` across five real multi-donor single-cell cohorts (0.597 on the cell-state average), 0.930 AUPRC (0.0% FDP) on simulated multi-donor cells, and ranks slightly above `limma-voom` on average in bulk cohorts (0.588 vs 0.583 AUPRC, ahead in 19 of 24 draws; 0.681 vs 0.675, ahead in 107 of 148 draws: 30 of 36 from one yeast experiment and 77 of 112 from five other studies).
 - **Mean and variance shifts in one pass:** Alongside standard differential expression (`padj`), single-cell contrasts with four or more donors report biological variance shifts (`padj_disp`) that catch bimodal or split-state genes whose average expression stays flat.
 - **Handles real-world inputs cleanly:** Automatically recovers raw molecule counts from library-normalized or `log1p`-transformed matrices without mutating caller arrays, handles binary `0/1` matrices, and supports arbitrary design formulas, splines, multi-row contrasts, and nullable pandas columns.
-- **Scales to million-cell atlases on CPU:** Uses every cell without subsampling, running a real human gut cohort in 13.0 seconds, streaming 100k backed cells from disk in 0.6 GiB of memory, fitting 500,000 cells (500 donors, 50 states) in 51.2 seconds (two-arm) or 110.8 seconds and 3.3 GiB (6 covariates), and fitting 2 million cells (6 covariates) in 108.5 seconds (1.8 minutes) and 3.8 GiB on 16 CPU threads.
+- **Scales to million-cell atlases on CPU:** Uses every cell without subsampling, running a real human gut cohort in 9.9 seconds, streaming 100k backed cells from disk in 0.6 GiB of memory, fitting 500,000 cells (500 donors, 50 states) in 54.4 seconds (two-arm) or 156.3 seconds and 3.3 GiB (6 covariates), and fitting 2 million cells (6 covariates) in 153.5 seconds (2.6 minutes) and 3.7 GiB on a cloud machine with 16 CPU threads.
 
 ## How It Works
 
@@ -81,6 +79,7 @@ python3 benchmarks/reproduce.py --all --data-dir ./data
 ## Scope and Notes
 
 - **Single-replicate arms:** Because leverage-adjusted calibration protects against a single donor driving a contrast, comparing one treated donor against many controls is intentionally conservative; replicated designs (two or more donors per arm) keep full power.
+- **Most genes should not change:** The common zero follows the unchanged majority. When about a third or more of all genes shift in one direction and the rest have only a few molecules per sample, the zero can follow the changed genes instead; check that the median `log2fc` is plausible.
 - **Dispersion testing:** `pval_disp` and `padj_disp` are computed for single-cell single-degree-of-freedom contrasts with at least four donors and return `NaN` for bulk data or smaller cohorts.
 - **Full history and detailed tradeoffs:** See [CHANGELOG.md](CHANGELOG.md) for every past release, historical benchmark tables, and detailed tradeoff notes.
 

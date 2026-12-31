@@ -1,5 +1,27 @@
 # Changelog
 
+## [1.5.0] — 2026-12-30
+
+Compared with 1.4.0 on identical Google Cloud c3d-highmem-16 machines (16 vCPUs), one workload per machine. Absolute times are longer than those listed under 1.4.0, which were taken on a larger machine; only the paired numbers here are comparable.
+
+### Accuracy
+- **The common zero follows most genes:** where "no change" lies is now asked of all genes alike once their errors are smaller than what unchanged genes differ by, so a few genes with most of the molecules no longer set it. Schurch yeast AUROC rises from 0.924 to 0.935 (recall 0.785 to 0.796, false-discovery proportion 2.9% to 2.3%), and paired Airway discoveries from 4,148 to 4,227.
+- **The uncertainty of that zero enters the p-value of every single contrast:** genes that move together leave the zero itself uncertain, and this variance is now estimated from the residuals of quiet genes. On the 613 SEQC genes with TaqMan truth, AUROC rises from 0.919 to 0.948 and the false-discovery proportion falls from 10.3% to 4.8%.
+- **`lfc_threshold` starts where the plain test is:** the uncertainty of the zero and the moderated test now hold at every threshold. In 1.4.0 any threshold above zero, however small, switched moderation off.
+- **Bulk ranking:** mean AUPRC goes from 0.6802 to 0.6808 over 148 draws (`limma-voom` 0.6752), and Isocline ranks above `limma-voom` in 107 draws, up from 81. Almost all of that gain is one experiment: the Schurch yeast draws go from 4 to 30 of 36, while the other five studies together stay at 77 of 112.
+- **Single cells:** mean top-500 agreement with pseudobulk `edgeR-QLF` over five cohorts goes from 0.5677 to 0.5718 (0.5930 to 0.5966 on the cell-state average).
+- **`meta_de` replication:** `pval_two_studies` now combines all studies but the strongest (Fisher's method, Benjamini and Heller 2008) instead of using the second-smallest p-value alone. With two studies the result is unchanged; with three or more, signals shared by several studies are found more often, and a single strong study or a pair with opposite signs still does not pass.
+
+### Speed and memory
+- **Two cell states are fitted at once** when counts are in memory, each with its own share of the threads you ask for, and the inner loops are faster: 500,000 cells take 71.3 to 54.4 s with two arms (1.31x) and 182.4 to 156.3 s with six covariates (1.17x); two million cells take 175.0 to 153.5 s (1.14x).
+- **Memory is given back earlier:** peak memory falls from 3,347 to 3,058 MiB when 100,000 cells in 500 states are read from disk, and from 3,389 to 3,336 MiB for 500,000 cells with six covariates.
+
+### Trade-offs
+- Medium in-memory cohorts use more memory, because two states are fitted at once: 1,814 to 2,010 MiB for 200,000 cells, 6,459 to 6,758 MiB for one million, and 3,756 to 4,021 MiB for 300,000 cells of 250 donors.
+- Agreement with `edgeR-QLF` falls slightly in three of five single-cell cohorts (Kong 0.3713 to 0.3684, Wilk 0.3950 to 0.3939, Haber 0.5756 to 0.5718).
+- With one yeast sample against six, true discoveries fall from 82.6 to 79.7 on average; rare-state recall at a 2.8-fold change goes from 0.6722 to 0.6667.
+- In mouse-muscle donor shuffles that ignore age and sex, mean false calls rise from 66.4 to 73.6; shuffles within age and sex stay at zero.
+
 ## [1.4.0] — 2026-12-30
 
 ### Statistical & Modeling Improvements
@@ -8,7 +30,7 @@
 
 ### Performance, Memory & Platform Engineering
 - **16th-order `M=8` Golub–Welsch compact donor quadrature with exact Lambert-W `polish_indiv`:** Speeds up `500k × 25k × 500d (p=2)` by `1.20×` (`61.4 -> 51.2 s` on 16 vCPU) while reducing peak RSS by `38.1 MiB` (`3474.2 -> 3436.1 MiB`).
-- **`0`-ULP Rank-1 factored per-cell variance, L1-tiled `TILE_D=32` Newton, and explicit OpenMP `num_threads` enforcement:** Cuts peak RSS by `-145.8 MiB` on `300k_p10` (`1648.1 -> 1502.3 MiB`), `-80.2 MiB` on `500k_p8` (`3453.9 -> 3373.7 MiB`), and `-28.1 MiB` on disk-backed `100k × 500`-state streaming (`621.3 -> 593.2 MiB`), while enforcing strict `n_threads` compliance across OpenMP regions launched from worker pthreads.
+- **`0`-ULP Rank-1 factored per-cell variance, L1-tiled `TILE_D=32` Newton, and explicit OpenMP `num_threads` enforcement:** Cuts peak RSS by `-145.8 MiB` on `300k_p10` (`1648.1 -> 1502.3 MiB`), `-80.2 MiB` on `500k_p8` (`3453.9 -> 3373.7 MiB`), and `-28.1 MiB` on `100k × 4-state` high-count disk streaming (`621.3 -> 593.2 MiB`), while enforcing strict `n_threads` compliance across OpenMP regions launched from worker pthreads.
 
 ## [1.3.0] - 2026-12-29
 

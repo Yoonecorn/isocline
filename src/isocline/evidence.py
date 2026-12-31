@@ -16,6 +16,7 @@ from __future__ import annotations
 import ctypes
 from functools import partial
 import math
+import threading
 
 import numpy as np
 from scipy import sparse, special
@@ -107,6 +108,12 @@ def configure(lib):
     ):
         fn = getattr(lib, name)
         fn.argtypes, fn.restype = args, back
+
+
+def release_scratch(lib):
+    """Give buffers that no fit is using back to the system. Changes no result."""
+    if lib is not None and hasattr(lib, "law_arena_trim_c"):
+        lib.law_arena_trim_c()
 
 
 def _lib(backend):
@@ -991,6 +998,32 @@ def _shapes(A, x, like, lib, tol=1e-6):
     return rho_mix, window, _expected(A, x, rho_mix)
 
 
+def _core_excess(b, v):
+    """How much the scores of unchanged genes scatter around their common zero beyond their own variances v, read off the core of their distribution (an empirical null).
+
+    Most genes do not change, so the shortest interval that holds half of the unchanged ones ends at their quartiles, wherever the changed ones lie. For one tested
+    coefficient the share of unchanged genes is what lies evenly around the shortest half of all genes, at least half; for several, distances from the present zero are used
+    and the share is taken to be a half. Without excess, or where the core is narrower than its errors allow, zero. Scores and their variances hold near the zero they are taken at."""
+    ok = np.all(np.isfinite(b), axis=1) & np.isfinite(v) & (v > 0.0)
+    b, v = b[ok], v[ok]
+    n, q = b.shape
+    if n == 0:
+        return 0.0
+    if q == 1:
+        order = np.lexsort((v, b[:, 0]))
+        at, var = b[order, 0], v[order]
+        shortest = lambda k: int(np.argmin(at[k - 1:] - at[:n - k + 1]))
+        half = n // 2 + 1
+        even = max(n - abs(n - half - 2 * shortest(half)), 0.5 * n)
+        k = min(int(0.5 * even) + 1, n)
+        i = shortest(k)
+        core, var = 0.5 * (at[i + k - 1] - at[i]) / special.ndtri(0.75), var[i:i + k]
+        return max(float(core * core - np.median(var)), 0.0)
+    far = np.sum(b ** 2, axis=1)
+    order = np.lexsort((v, far))[:n // 4 + 1]
+    return max(float(far[order[-1]] / special.chdtri(q, 0.5) - np.median(v[order])), 0.0)
+
+
 def _zero(b, var, far, E, s2, lib):
     """Zero of a contrast: the most likely centre of the effects b (genes x coefficients), var their variance, if they are normal around it with variances s2 in units of the donor variance and
     unknown shares, reached uphill from 0. far: how far every gene is from 0 (see Fits.scores); from there distances change as those of normal numbers. Where many genes do not change,
@@ -1275,50 +1308,70 @@ _LOG_PMIN = math.log(1e-300)
 
 
 
-def _smyth_moderated_pown(pown, A, bt, v_cal, x, rho, q, free_df, cr2_df, delta, odd, order):
-    if delta > 0.0 or free_df <= 4:
+def _smyth_moderated_pown(pown, A, bt, v_cal, x, rho, q, free_df, cr2_df, delta, odd, order, lib=None):
+    if free_df <= 4:
         return pown
     G_n = len(pown)
     if G_n < 2:
         return pown
     w_nu = float(free_df - 4) / float(free_df - 2)
-
-    w_p = np.exp(np.maximum(A - A.max(axis=1, keepdims=True), -700.0)) * rho
-    w_p /= np.maximum(w_p.sum(axis=1, keepdims=True), 1e-300)
-    inv_sd = 1.0 / np.sqrt(np.maximum(v_cal, 1e-300))
-    if bt.ndim == 2:
-        z_bar_sq = ((w_p * (bt * inv_sd)).sum(axis=1)) ** 2
+    if lib is not None and hasattr(lib, "law_smyth_mod_prep_c") and bt.ndim == 2 and x.shape[1] <= 128:
+        z_bar_sq = np.empty(G_n, dtype=np.float64)
+        iqr_diff = np.empty(G_n, dtype=np.float64)
+        lib.law_smyth_mod_prep_c(
+            G_n, x.shape[1],
+            _ptr(np.ascontiguousarray(A, dtype=np.float64)),
+            _ptr(np.ascontiguousarray(bt, dtype=np.float64)),
+            _ptr(np.ascontiguousarray(v_cal, dtype=np.float64)),
+            _ptr(np.ascontiguousarray(x, dtype=np.float64)),
+            _ptr(np.ascontiguousarray(rho, dtype=np.float64)),
+            _ptr(z_bar_sq), _ptr(iqr_diff),
+        )
+        sig_iqr = max(float(np.median(iqr_diff)) / (2.0 * float(special.ndtri(0.75))), float(0.25 * WIDTH))
     else:
-        z_vec = np.einsum("gk,gkj->gj", w_p, bt * inv_sd[:, :, None])
-        z_bar_sq = np.sum(z_vec * z_vec, axis=1)
-    f_stat = z_bar_sq / float(q)
-
-    r_cs = np.cumsum(rho / np.maximum(rho.sum(axis=1, keepdims=True), 1e-300), axis=1)
-    ga_i = np.arange(G_n)
-    x_q25 = x[ga_i, np.clip(np.sum(r_cs < 0.25, axis=1), 0, x.shape[1] - 1)]
-    x_q75 = x[ga_i, np.clip(np.sum(r_cs < 0.75, axis=1), 0, x.shape[1] - 1)]
-    sig_iqr = max(float(np.median(x_q75 - x_q25)) / (2.0 * float(special.ndtri(0.75))), float(0.25 * WIDTH))
+        w_p = np.exp(np.maximum(A - A.max(axis=1, keepdims=True), -700.0)) * rho
+        w_p /= np.maximum(w_p.sum(axis=1, keepdims=True), 1e-300)
+        inv_sd = 1.0 / np.sqrt(np.maximum(v_cal, 1e-300))
+        if bt.ndim == 2:
+            z_bar_sq = ((w_p * (bt * inv_sd)).sum(axis=1)) ** 2
+        else:
+            z_vec = np.einsum("gk,gkj->gj", w_p, bt * inv_sd[:, :, None])
+            z_bar_sq = np.sum(z_vec * z_vec, axis=1)
+        r_cs = np.cumsum(rho / np.maximum(rho.sum(axis=1, keepdims=True), 1e-300), axis=1)
+        ga_i = np.arange(G_n)
+        x_q25 = x[ga_i, np.clip(np.sum(r_cs < 0.25, axis=1), 0, x.shape[1] - 1)]
+        x_q75 = x[ga_i, np.clip(np.sum(r_cs < 0.75, axis=1), 0, x.shape[1] - 1)]
+        sig_iqr = max(float(np.median(x_q75 - x_q25)) / (2.0 * float(special.ndtri(0.75))), float(0.25 * WIDTH))
     d0_prior = 2.0 * _inv_trigamma_scalar(sig_iqr * sig_iqr)
     df_tot = float(free_df) + d0_prior
     if cr2_df is not None and np.isfinite(cr2_df):
         df_tot = min(df_tot, float(cr2_df))
-
     a_b, b_b = 0.5 * df_tot, 0.5 * float(q)
-    u_b = df_tot / np.maximum(df_tot + z_bar_sq, 1e-300)
-    p_mod = special.betainc(a_b, b_b, u_b)
-    lp_mod_ord = np.log(np.maximum(p_mod, 1e-300))
-    under = p_mod <= 1e-290
-    if np.any(under):
-        fu = np.maximum(f_stat[under], 1.0)
-        log_B = float(special.betaln(a_b, b_b))
-        uu = df_tot / (df_tot + float(q) * fu)
-        lp_mod_ord[under] = np.maximum(a_b * np.log(np.maximum(uu, 1e-300)) + (b_b - 1.0) * np.log1p(-uu) - math.log(a_b) - log_B, _LOG_PMIN)
 
+    def log_tail(z_sq):
+        p_mod = special.betainc(a_b, b_b, df_tot / np.maximum(df_tot + z_sq, 1e-300))
+        lp = np.log(np.maximum(p_mod, 1e-300))
+        under = p_mod <= 1e-290
+        if np.any(under):
+            fu = np.maximum(z_sq[under] / float(q), 1.0)
+            log_B = float(special.betaln(a_b, b_b))
+            uu = df_tot / (df_tot + float(q) * fu)
+            lp[under] = np.maximum(a_b * np.log(np.maximum(uu, 1e-300)) + (b_b - 1.0) * np.log1p(-uu) - math.log(a_b) - log_B, _LOG_PMIN)
+        return lp
+
+    if delta <= 0.0:
+        lp_mod_ord = log_tail(z_bar_sq)
+    else:  # both tails beyond delta, in the errors of the same average; at delta = 0 they add up to the p-value above
+        w_p = np.exp(np.maximum(A - A.max(axis=1, keepdims=True), -700.0)) * rho
+        d = delta * np.sum(w_p / np.sqrt(np.maximum(v_cal, 1e-300)), axis=1) / np.maximum(np.sum(w_p, axis=1), 1e-300)
+        near = np.sqrt(z_bar_sq) - d
+        lp_near, far = log_tail(near ** 2), 0.5 * np.exp(log_tail((near + 2.0 * d) ** 2))
+        p_mod = np.where(near >= 0.0, 0.5 * np.exp(lp_near), 1.0 - 0.5 * np.exp(lp_near)) + far
+        lp_mod_ord = np.where(p_mod > 1e-290, np.log(np.maximum(p_mod, 1e-300)), lp_near - LN2)
     back = np.empty(G_n, dtype=np.int64)
     back[order] = np.arange(G_n)
     lp_mod = lp_mod_ord[back]
     lp_own = np.log(np.maximum(pown, 1e-300))
-
     lg_bonf = math.log(float(G_n + 1))
     beta_bonf = special.ndtr((-lp_own - 2.0 * lg_bonf) / lg_bonf)
     if odd is not None:
@@ -1351,6 +1404,62 @@ def _donor_share_ebsafe_pown(pown, beyond, table, lP, share, w_eb, backend):
     alpha = 0.5 * np.clip(share, 0.0, 1.0) * w_mass
     lp_safe = np.maximum(lp_own, lp_pool)
     return _even_counts(np.exp(np.clip((1.0 - alpha) * lp_own + alpha * lp_safe, _LOG_PMIN, 0.0)))
+
+def _mad_pathway_vzero(residual, order, unit_in, X_design, cluster_in, post_w, b, v_cal, c0):
+    """Zero-knob shortest-half breakdown variance Var(c_hat) across G_eff correlated gene modules."""
+    D_r = X_design.shape[0]
+    G_n = len(order)
+    if unit_in is None or len(unit_in) != D_r or int(np.unique(unit_in).size) != D_r:
+        return 0.0
+    if cluster_in is not None:
+        _, first_idx, inv_c = np.unique(cluster_in, return_index=True, return_inverse=True)
+        inv_c = np.argsort(np.argsort(first_idx))[inv_c.ravel()]
+        Z_cl = np.zeros((D_r, int(inv_c.max()) + 1), dtype=np.float64)
+        Z_cl[np.arange(D_r), inv_c] = 1.0
+        X_f = np.column_stack([X_design, Z_cl])
+    else:
+        X_f = X_design
+    evals, evecs = np.linalg.eigh(X_f.T @ X_f)
+    keep_e = evals > 1e-10 * max(float(evals[-1]), 1e-30)
+    nu_r = D_r - int(np.sum(keep_e))
+    if nu_r < 2:  # squared residual correlations of a gene pair average 1 / nu_r: below two there is nothing left to compare
+        return 0.0
+
+    b_m = (post_w * b).sum(axis=1)
+    v_m = np.maximum((post_w * v_cal).sum(axis=1), 1e-300)
+    qm = v_m <= float(np.median(v_m))
+    b_i = b_m[qm]
+    vq_m = float(np.median(v_m[qm]))
+    c_mad = 1.0 / float(special.ndtri(0.75))
+    mad_b = c_mad * float(np.median(np.abs(b_i - np.median(b_i))))
+    G_q = float(int(qm.sum()))
+    v_exc = mad_b * mad_b - vq_m * (1.0 + math.sqrt(math.pi / max(G_q, 1.0)))
+    if not (v_exc > 0.0):
+        return 0.0
+    # Exact covariate-unit-invariant Wiener scale `u_scale = c0 * D / 4` (`== 1.0` on balanced [0,1] arms, scales as ||X1||^-2!):
+    u_scale = max(float(c0) * float(D_r) * 0.25, 1e-300)
+    v_eff = (v_exc * v_exc) / (u_scale + v_exc)
+
+    # Correlation of donors over the residual directions of the quiet genes, summed over blocks of genes: memory D x D, not G x D
+    Q_f = X_f @ (evecs[:, keep_e] / np.sqrt(evals[keep_e])[None, :])
+    quiet, block = np.asarray(order)[qm], max(D_r, 1024)
+    M_don, Gv_m = np.zeros((D_r, D_r)), 0
+    for g0 in range(0, len(quiet), block):
+        R_perp = residual[np.ix_(quiet[g0:g0 + block], unit_in)].astype(np.float64) / 16.0
+        R_perp -= (R_perp @ Q_f) @ Q_f.T
+        rn_m = np.sqrt(np.einsum("gd,gd->g", R_perp, R_perp))
+        ok_m = rn_m > 1e-9
+        Um = R_perp[ok_m] / rn_m[ok_m, None]
+        M_don += Um.T @ Um
+        Gv_m += int(ok_m.sum())
+    if Gv_m < 2:
+        return 0.0
+    frob2 = float(np.sum(M_don * M_don))
+    rho2_r = max(0.0, (frob2 - Gv_m - Gv_m * (Gv_m - 1.0) / float(nu_r)) / max(Gv_m * (Gv_m - 1.0) * (1.0 - 1.0 / float(nu_r)), 1e-12))
+    G_eff = float(Gv_m) / (1.0 + float(Gv_m - 1) * rho2_r)
+    vz = 0.5 * v_eff / max(G_eff, float(nu_r))
+    return float(_even_counts(np.array([vz]))[0])
+
 
 def _odd_donors(fits, A, x, rho, E):
     """One donor's effect in one gene is, rarely, far larger than the gene's donors vary: a gene the donor lacks, say. How often and how far is learned from every donor of every gene, each
@@ -1738,6 +1847,13 @@ def fit_node(C, LL, X, q=1, *, keep=None, off=None, pc=None, wt=None, sizes=True
         small = 0.01 * math.sqrt(np.median(var))
         E_zero = np.maximum(E, np.maximum(var, 1e-2))
         sb0, sv0, sf0 = fits.scores(E)
+
+        def blurred(b, v, far):
+            """Where the zero lies is asked of all genes alike once their errors are smaller than what unchanged genes differ by: a few genes with most of the molecules do not set it.
+            Asked anew at every zero: away from it, scores of genes with few molecules scatter more than their variances say."""
+            t = v + _core_excess(b, v)
+            return b, t, far * (v / np.maximum(t, 1e-300))
+
         def _zero_ll(c_try):
             t_m = sv0[:, None] + s2[None] * E_zero[:, None]
             r2_m = np.maximum(sf0 * sv0 + np.sum(c_try * (c_try - 2.0 * sb0), axis=1), 0.0)
@@ -1757,7 +1873,7 @@ def fit_node(C, LL, X, q=1, *, keep=None, off=None, pc=None, wt=None, sizes=True
             coef[:, -q:] -= centre
             if step and np.max(np.abs(centre)) < small:
                 break
-            score = (sb0, sv0, sf0) if not step and not centre.any() else fits.scores(E)
+            score = blurred(*((sb0, sv0, sf0) if not step and not centre.any() else fits.scores(E)))
             centre = _zero(*score, E_zero, s2, lib)
             centre /= max(1.0, np.max(np.abs(X1 @ centre)))  # no donor by more than one log unit at a time: scores are straight lines, rates are not
     # log rate of a gene in a typical donor
@@ -1797,6 +1913,10 @@ def fit_node(C, LL, X, q=1, *, keep=None, off=None, pc=None, wt=None, sizes=True
             cluster, lib=lib, fwl=sizes,
         )
     v_cal = np.ascontiguousarray(v * cr2_scale[:, None])
+    if sizes and q == 1 and not isinstance(C, _PairTable):
+        vz_mp = _mad_pathway_vzero(residual, order, unit, X, cluster, post_w, b, v_cal, c0)
+        if vz_mp > 0.0:
+            v_cal = np.ascontiguousarray(v_cal + vz_mp)
     pi, ll = _effects(A, bt, v_cal, x, rho, s2, q, lib)
     ref_tail = noise_tail(q, ZFINE)
     tail = ref_tail if cr2_df is None else noise_tail(q, ZFINE, df=cr2_df)
@@ -1804,7 +1924,7 @@ def fit_node(C, LL, X, q=1, *, keep=None, off=None, pc=None, wt=None, sizes=True
     size = np.empty(D)
     size[turn] = LL
     beyond = np.maximum(e - table[:, 0], 0.0)
-    pown = _smyth_moderated_pown(pown, A, bt, v_cal, x, rho, q, D - p, cr2_df, delta, odd, order)
+    pown = _smyth_moderated_pown(pown, A, bt, v_cal, x, rho, q, D - p, cr2_df, delta, odd, order, lib=lib)
     pown = _donor_share_ebsafe_pown(pown, beyond, table, lP, s[:, 6], float(pi[1:].sum()), backend)
     return {
         "evidence": e, "beyond": beyond, "p_own": pown, "E": table, "lP": lP, "rE": rE, "effect": s[:, 0], "var": s[:, 1], "donor_var": np.exp(s[:, 2]),
@@ -1982,8 +2102,11 @@ def standard_average(nodes, share, D, G, lib):
         num[at] += sk * (C.dense() / mu)
         den[at] += sk
         var[at] += sk ** 2 / mu
-    I = np.where(den > 0, den ** 2 / np.maximum(var, 1e-300), 0.0)
-    return I * num / np.maximum(den, 1e-300), I / level, s
+    for d in range(D):  # in place, one donor after the other: these are the largest arrays of the whole analysis
+        information = np.where(den[d] > 0, den[d] ** 2 / np.maximum(var[d], 1e-300), 0.0)
+        num[d] = information * num[d] / np.maximum(den[d], 1e-300)
+        den[d] = information / level
+    return num, den, s
 
 
 # ---------------------------------------------------------------------------
@@ -2508,40 +2631,52 @@ def infer(st, states, X0, X1, *, block=None, off=None, wt=None, delta=0.0, cells
             _pw.restype = ctypes.c_int
             cur_t = max(1, int(_pw()))
 
+    reading = threading.Lock()  # sums over cells are kept for one state at a time: states fitted side by side read them in turn, and fit on arrays of their own
+
+    def _forget(k=None):
+        for held in (st["C"], st.get("squares")):
+            if hasattr(held, "release"):
+                held.release(k)
+
+    def _read_state(k, *args, last=False, **how):
+        with reading:
+            out = _read(st, k, *args, **how)
+            if last and not how.get("brief", False):
+                _forget(k)  # the fit has what it needs
+            return out
+
     def _run_one_state(k_st):
         grp_out = []
         there = np.flatnonzero(np.asarray(st["L"][k_st]) > 0)
-        genes = np.flatnonzero(np.asarray(st["C"][k_st]).sum(axis=0) > 0)
+        with reading:
+            genes = np.flatnonzero(np.asarray(st["C"][k_st]).sum(axis=0) > 0)
         if there.size == 0 or genes.size == 0:
             return k_st, None, grp_out
         if spread and not testable(X0[there], X1[there], None if block is None else block[there], replicated=True):
             return k_st, None, grp_out
-        cp_k = known[k_st] if (cells is None and k_st in known) else (copies_per_molecule(st, k_st, lib) if cells is None else None)
+        with reading:
+            cp_k = known[k_st] if (cells is None and k_st in known) else (copies_per_molecule(st, k_st, lib) if cells is None else None)
         blk_there = None if block is None else block[there]
-        for kind, rows, inv, head, X, dims, back in comparisons(X0[there], X1[there], blk_there):
+        asked = list(comparisons(X0[there], X1[there], blk_there))
+        for i, (kind, rows, inv, head, X, dims, back) in enumerate(asked):
             cl_node = None
             if blk_there is not None:
                 bk_sub = blk_there[head]
                 if any(int(np.sum(bk_sub == bv)) > 1 + dims for bv in np.unique(bk_sub)):
                     cl_node = bk_sub
-            node = fit(kind, partial(_read, st, k_st, there, genes, rows, inv, head, X, off, wt, cp_k, cells, spread, lib, independent=cl_node is None), X, dims, back, genes, first[kind][there[head]], cluster=cl_node)
+            node = fit(kind, partial(_read_state, k_st, there, genes, rows, inv, head, X, off, wt, cp_k, cells, spread, lib, independent=cl_node is None, last=i == len(asked) - 1), X, dims, back, genes, first[kind][there[head]], cluster=cl_node)
             if node is not None:
                 grp_out.append(node)
         return k_st, cp_k, grp_out
 
-    if has_omp and len(states) >= 2 and cur_t >= 4 and st.get("squares") is None:
+    squares = st.get("squares")
+    if has_omp and len(states) >= 2 and cur_t >= 4 and (squares is None or getattr(squares, "in_memory", False)):
         from concurrent.futures import ThreadPoolExecutor
-        inner_t = max(1, math.isqrt(cur_t))
-        n_outer = min(len(states), max(1, cur_t // inner_t))
-        _set_t = lib.law_set_threads_c
-        _set_t.argtypes = [ctypes.c_int]
-        _set_t.restype = ctypes.c_int
-        prev_t = int(_set_t(int(inner_t)))
-        try:
-            with ThreadPoolExecutor(max_workers=n_outer) as ex:
-                st_res = list(ex.map(_run_one_state, states))
-        finally:
-            _set_t(int(prev_t))
+        # sums alone: as many states side by side as threads for each; with single cells behind them every fit holds much more memory: two
+        n_outer = min(len(states), cur_t // max(1, math.isqrt(cur_t)) if squares is None else 2)
+        inner_t = max(1, math.isqrt(cur_t)) if squares is None else cur_t // n_outer
+        with ThreadPoolExecutor(max_workers=n_outer, initializer=lib.law_share_threads_c, initargs=(inner_t,)) as ex:
+            st_res = list(ex.map(_run_one_state, states))
         by_state = []
         for k_st, cp_k, grp_out in st_res:
             if cells is None and cp_k is not None and k_st not in known:
@@ -2555,6 +2690,8 @@ def infer(st, states, X0, X1, *, block=None, off=None, wt=None, delta=0.0, cells
                 known[k_st] = cp_k
             by_state.append(grp_out)
 
+    _forget()
+    release_scratch(lib)
     nodes = [n for group in by_state for n in group]
     out = {name: np.full((K, G), np.nan) for name in ("log2fc", "shrunk", "se", "lfsr", "pval")}
     tested_k = np.zeros((K, G), dtype=bool)
@@ -2591,6 +2728,10 @@ def infer(st, states, X0, X1, *, block=None, off=None, wt=None, delta=0.0, cells
         gene["pval"] = np.where(tested, out["pval"][used[0]], 1.0)
     else:
         gene["evidence"], gene["pval"] = pvalues(nodes)
+        if len(used) > 1 and not spread:  # the null tables of single states are done with; the average over states gets its own
+            for n in nodes:
+                for name in ("E", "lP", "rE", "residual"):
+                    n.pop(name, None)
     # the average over states at one composition for all samples: the mean share of a state among the cells of a sample
     average = [] if spread else nodes
     if len(used) > 1 and not spread:
@@ -2624,8 +2765,10 @@ def infer(st, states, X0, X1, *, block=None, off=None, wt=None, delta=0.0, cells
                     dep[np.ix_(n["unit"], n["genes"])] += s[a, n["genes"]] * n["depth"][:, None]
                     pos[np.ix_(n["unit"], n["genes"])] += s[a, n["genes"]]
                 dep = (dep / np.maximum(pos, 1e-300))[np.ix_(unit, seen)]
+            o = E[np.ix_(unit, seen)]
+            del E
             with np.errstate(divide="ignore"):
-                o = np.log(E[np.ix_(unit, seen)])
+                np.log(o, out=o)
             values = Counts(C, unit, seen), np.ones(unit.size), o, None, None if wt is None else wt[np.ix_(unit, seen)], dep
             node = fit(kind, lambda brief=False: values, X, dims, back, seen, unit)
             if node is not None:
