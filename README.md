@@ -1,5 +1,7 @@
 # Isocline
 
+Part of [Panbiota](https://github.com/openevidence/panbiota) — OpenEvidence's open-source computational biology stack.
+
 https://github.com/user-attachments/assets/42aa9c49-63d6-4386-b755-67e4f73e2cb3
 
 **Donor-replicated differential expression for single-cell and bulk RNA-seq with nothing to tune.**
